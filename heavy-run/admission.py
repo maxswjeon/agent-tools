@@ -14,6 +14,9 @@ GIB = 1024 * MIB
 HIGH = 34 * GIB
 MAX = 38 * GIB
 START_SECONDS = 2
+HEAVY = 24 * GIB
+HEAVY_START = 16 * GIB
+CALM_PSI = 1.0
 CGROUP = Path("/sys/fs/cgroup")
 CONFIG = Path(__file__).with_name("pool-name")
 UNIT = """[Unit]
@@ -162,20 +165,73 @@ def legacy_memory(units: dict[str, int]) -> tuple[int, int]:
     return sum(limits.values()), sum(usage.values())
 
 
-def headroom(pool: Path) -> tuple[int, float]:
+def host_room() -> int:
     available = next(line for line in Path("/proc/meminfo").read_text().splitlines()
                      if line.startswith("MemAvailable:"))
-    room = int(available.split()[1]) * 1024 - 4 * GIB
+    return max(0, int(available.split()[1]) * 1024 - 4 * GIB)
+
+
+def cache_credit(path: Path, current: int) -> int:
+    """Estimate a portion of clean, inactive disk cache. No slab or shmem."""
+    try:
+        stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
+        inactive, file, shared, dirty, writeback = (
+            int(stat[key]) for key in ("inactive_file", "file", "shmem", "file_dirty", "file_writeback"))
+    except (OSError, ValueError, KeyError):
+        return 0
+    if min(inactive, file, shared, dirty, writeback) < 0:
+        return 0
+    clean = min(inactive, file - shared, current) - dirty - writeback
+    return min(8 * GIB, max(0, clean) // 2)
+
+
+@dataclass(frozen=True)
+class Headroom:
+    host: int
+    psi: float
+    high: int | None = None
+    hard: int | None = None
+    credit: int = 0
+    peak_safe: bool = True
+
+    @property
+    def room(self) -> int:
+        soft = self.host if self.high is None else self.high + self.credit
+        return max(0, min(self.host, soft, self.host if self.hard is None else self.hard))
+
+
+def headroom(pool: Path) -> Headroom:
+    host = host_room()
     psi = max(pressure(Path("/proc/pressure/memory")), pressure(pool / "memory.pressure"))
+    ancestors = []
     for parent in pool.parents:
         if parent == CGROUP:
             break
-        for key in ("memory.high", "memory.max"):
-            value = (parent / key).read_text().strip()
-            if value != "max":
-                room = min(room, int(value) - number(parent / "memory.current"))
-                psi = max(psi, pressure(parent / "memory.pressure"))
-    return max(0, room), psi
+        high = (parent / "memory.high").read_text().strip()
+        hard = (parent / "memory.max").read_text().strip()
+        if high != "max" or hard != "max":
+            psi = max(psi, pressure(parent / "memory.pressure"))
+            ancestors.append((parent, high, hard, number(parent / "memory.current")))
+    soft_rooms, adjusted, hard_rooms = [], [], []
+    peak_safe = True
+    for parent, high, hard, current in ancestors:
+        credit = 0
+        if high != "max":
+            margin = int(high) - current
+            if margin > 0 and psi < CALM_PSI:
+                credit = cache_credit(parent, current)
+            soft_rooms.append(margin)
+            adjusted.append(margin + credit)
+        if hard != "max":
+            free = int(hard) - current
+            hard_rooms.append(free)
+            # A 16 GiB start must fit without reclaim. Require evidence that
+            # a subsequent climb to 24 GiB could also fit on this ancestor.
+            if free < HEAVY and credit < HEAVY - free:
+                peak_safe = False
+    # A parent includes its descendants' cache. Never sum their credits.
+    gain = min(adjusted) - min(soft_rooms) if adjusted else 0
+    return Headroom(host, psi, min(soft_rooms, default=None), min(hard_rooms, default=None), gain, peak_safe)
 
 
 @dataclass(frozen=True)
@@ -188,11 +244,20 @@ class Usage:
     psi: float
     outside_current: int | None = None
     bridge: bool = False
+    limits: Headroom | None = None
+    unseen: int = 0
+
+    def start_charge(self, request: int) -> int:
+        if (request == HEAVY and not self.outside and not self.pending and self.psi < CALM_PSI
+                and self.limits and self.limits.peak_safe and self.limits.host >= request):
+            return HEAVY_START
+        return request
 
     def reason(self, request: int) -> str:
         if self.psi >= 5:
             return "memory pressure"
-        if self.pending + request > self.room:
+        start = self.start_charge(request)
+        if self.pending + start > self.room:
             return "host or ancestor headroom"
         # Old, unmovable jobs retain their full limits. Only a separate,
         # verified child limit can safely lend unused capacity within the rest.
@@ -201,7 +266,9 @@ class Usage:
         if self.outside and reserved > MAX:
             return "legacy reservations"
         other = self.outside if self.outside_current is None else self.outside_current
-        if total + other > HIGH:
+        if total + other > MAX and start < request:
+            return "공용 한도 38 GiB 초과"
+        if self.current + self.pending + start + other > HIGH:
             return "34 GiB admission threshold"
         return ""
 
@@ -236,10 +303,10 @@ def sample(pool: Path, busy: set[str], caps: dict[str, int], directory: Path,
         if not stamp or now - float(stamp) < START_SECONDS:
             pending += max(0, cap - current)
     current = number(pool / "memory.current")
-    room, psi = headroom(pool)
+    limits = headroom(pool)
     # Lock-only requests have no reliable MemoryCurrent yet. They can consume
     # headroom at both the host and the ancestor before our request starts.
     reserved, observed = legacy_memory(legacy)
     nominal = sum(caps[u] for u in busy if u not in legacy) * MIB + reserved
     return Usage(current, pending, reserved + unseen, nominal,
-                 max(0, room - unseen), psi, observed + unseen, bridge and bool(legacy))
+                 max(0, limits.room - unseen), limits.psi, observed + unseen, bridge and bool(legacy), limits, unseen)

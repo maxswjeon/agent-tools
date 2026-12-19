@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import NamedTuple
 
@@ -98,7 +99,7 @@ def runtime_dir() -> Path:
     return Path(runtime) / "heavy-run"
 
 
-def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, str, float]:
+def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, str, float, admission.Usage | None]:
     directory = runtime_dir()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory.chmod(0o700)
@@ -108,7 +109,7 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
         try:
             fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return None, "admission lock busy", 0.0
+            return None, "admission lock busy", 0.0, None
         busy = set()
         available = {}
         for unit in UNIT_MIB:
@@ -123,13 +124,13 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
         busy.update(active)
         used = sum(UNIT_MIB[u] for u in busy)
         view = None
-        fallback = "pool not configured or incompatible ancestor"
         try:
             pool = admission.open_pool()
             if pool:
                 view = admission.sample(pool, busy, UNIT_MIB, directory, active)
-        except (OSError, ValueError, subprocess.SubprocessError, StopIteration, IndexError) as error:
-            fallback = f"cannot verify pool ({error})"
+        except (OSError, ValueError, subprocess.SubprocessError, StopIteration, IndexError):
+            # A failed measurement must not change slices or skip pressure checks.
+            return None, "memory sample unavailable", 0.0, None
         if view is not None and pool is not None:
             info = (f"pool={pool.name} current={view.current // admission.MIB} MiB "
                     f"starting={view.pending // admission.MIB} MiB outside={view.outside // admission.MIB} MiB "
@@ -139,27 +140,35 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
             reason = view.reason(profile.mib * admission.MIB)
             slots = profile.slots
         else:
-            info = f"fallback={fallback}"
+            info = "fallback=pool not configured or incompatible ancestor"
             boundary = "--slice-inherit"
             reason = "공용 한도 38 GiB 초과" if used + profile.mib > BUDGET_MIB else ""
             slots = {"heavy-job": 1, "medium-job": 2}.get(profile.base, profile.slots)
         info += f" nominal={used} MiB busy={','.join(sorted(busy)) or '-'}"
+        if view and view.limits:
+            limits = view.limits
+            for key, value in (("host_after_reserve", limits.host), ("ancestor_high_raw", limits.high),
+                               ("ancestor_max_raw", limits.hard), ("high_credit", limits.credit),
+                               ("start_charge", view.start_charge(profile.mib * admission.MIB))):
+                info += f" {key}={value // admission.MIB} MiB" if value is not None else f" {key}=unlimited"
+            if status:
+                info += f" 2xlarge_start={view.start_charge(admission.HEAVY) // admission.MIB} MiB"
         if status:
             if view is not None and pool is not None:
                 events = dict(line.split() for line in (pool / "memory.events").read_text().splitlines())
                 info += f" high_events={events.get('high', '?')} oom_kill={events.get('oom_kill', '?')}"
-            return "status", f"{info} 2xlarge_spacing={spacing}s", 0.0
+            return "status", f"{info} 2xlarge_spacing={spacing}s", 0.0, view
         chosen = next((u for u in profile.units[:slots] if u not in busy), None)
         if chosen is None or len(busy.intersection(profile.units)) >= slots:
             reason = f"슬롯 {slots}개가 모두 사용 중입니다."
         if reason or chosen is None:
-            return None, f"{reason} ({info} requested={profile.mib} MiB)", 0.0
+            return None, f"{reason} ({info} requested={profile.mib} MiB)", 0.0, view
         # Under the same gate as the monotonic grant timestamp below. Never
         # hold a slot during a delay or substitute a smaller profile.
         if spacing:
             remaining = spacing_left(directory, busy, spacing)
             if remaining > 0:
-                return None, f"{SPACING_REASON} ({info} interval={spacing}s)", remaining
+                return None, f"{SPACING_REASON} ({info} interval={spacing}s)", remaining, view
         if view is not None and pool is not None:
             child = admission.bridge_path(pool)
             if view.bridge or (not view.outside and child.exists()):
@@ -173,7 +182,7 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
                     if verified:
                         boundary = f"--slice={child.name}"
                     elif used + profile.mib > BUDGET_MIB:
-                        return None, f"legacy reservations ({info} requested={profile.mib} MiB)", 0.0
+                        return None, f"legacy reservations ({info} requested={profile.mib} MiB)", 0.0, view
         slot = available[chosen]
         slot.seek(0)
         slot.truncate()
@@ -182,12 +191,12 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
         # Keep the same open file description alive past ExitStack and exec.
         inherited = os.dup(available[chosen].fileno())
         os.set_inheritable(inherited, True)
-        return chosen, boundary, 0.0
+        return chosen, boundary, 0.0, view
 
 
 def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
            retries: int, slept: float, first_block: str | None, learning: str,
-           spacing: int, spacing_slept: float) -> None:
+           spacing: int, spacing_slept: float, view: admission.Usage | None) -> None:
     """Bounded local diagnostics. Never record arguments, paths or child output."""
     event = {"time": int(time.time()), "profile": profile.base, "admitted": bool(unit),
              "wait_ms": round(elapsed * 1000), "reason": detail.split(" (", 1)[0],
@@ -195,11 +204,18 @@ def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
              "learning": learning}
     if spacing:
         event.update(spacing_seconds=spacing, spacing_sleep_ms=round(spacing_slept * 1000))
+    if view and view.limits:
+        request = profile.mib * admission.MIB
+        event.update(memory=asdict(view), start_bytes=view.start_charge(request))
+        if unit:
+            high = view.limits.high
+            raw = view.room if high is None else max(0, min(view.room, high - view.unseen))
+            event["prior_block"] = replace(view, limits=None, room=raw).reason(request)
     path = runtime_dir() / "admissions.jsonl"
     try:
         with path.open("a") as stream:
             fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if stream.tell() >= admission.MIB:
+            if stream.tell() >= 4 * admission.MIB:
                 stream.truncate(0)
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError:
@@ -217,12 +233,12 @@ def reserve(profile: Profile, wait: float, status: bool = False,
     spacing_slept = 0.0
     first_block = None
     while True:
-        unit, detail, spacing_left_s = attempt(profile, status, spacing)
+        unit, detail, spacing_left_s, view = attempt(profile, status, spacing)
         remaining = deadline - time.monotonic()
         if unit or remaining <= 0:
             if not status:
                 record(profile, unit, detail, time.monotonic() - start, retries, slept, first_block,
-                       learning, spacing, spacing_slept)
+                       learning, spacing, spacing_slept, view)
             return unit, detail
         # Neither the admission lock nor a job slot is held during a wait.
         if not retries:
@@ -305,6 +321,8 @@ def main(program: str, args: list[str]) -> int:
         return 1
     if unit is None:
         print(f"{program}: {detail} (wait={wait}s)", file=sys.stderr)
+        print("Check small-run --status. Keep local validation local. Do not skip it or move it to a remote "
+              "host to bypass admission.", file=sys.stderr)
         return 75
     if unit == "status":
         print(detail)

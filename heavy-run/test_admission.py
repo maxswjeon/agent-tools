@@ -53,7 +53,7 @@ class AdmissionTest(unittest.TestCase):
         (self.pool / "memory.current").write_text(str(2 * GIB))
         stamp = self.locks / f"{unit}.lock"
         stamp.write_text(str(time.monotonic()))
-        with patch.object(admission, "headroom", return_value=(MAX, 0)):
+        with patch.object(admission, "headroom", return_value=admission.Headroom(MAX, 0)):
             fresh = admission.sample(self.pool, {unit, "medium-job.scope"}, run.UNIT_MIB, self.locks, {unit})
             self.assertEqual((fresh.current, fresh.pending, fresh.outside), (2*GIB, 23*GIB, 4*GIB))
             self.assertEqual((fresh.room, fresh.outside_current), (MAX-4*GIB, 4*GIB))
@@ -82,7 +82,7 @@ class AdmissionTest(unittest.TestCase):
         ))
         result = subprocess.CompletedProcess([], 0, output)
         with patch.object(admission, "CGROUP", self.root), \
-                patch.object(admission, "headroom", return_value=(MAX, 0)), \
+                patch.object(admission, "headroom", return_value=admission.Headroom(MAX, 0)), \
                 patch.object(admission.subprocess, "run", return_value=result):
             view = admission.sample(self.pool, busy, run.UNIT_MIB, self.locks, busy)
             self.assertTrue(view.bridge)
@@ -123,7 +123,7 @@ class AdmissionTest(unittest.TestCase):
         (self.pool / "memory.current").write_text(str(8*GIB))
         output = self.legacy_scope(unit, 512*MIB, 94*MIB)
         with patch.object(admission, "CGROUP", self.root), \
-                patch.object(admission, "headroom", return_value=(MAX, 0)), \
+                patch.object(admission, "headroom", return_value=admission.Headroom(MAX, 0)), \
                 patch.object(admission.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, output)), \
                 patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
                 patch.object(run, "running_units", return_value={unit}), \
@@ -167,9 +167,106 @@ class AdmissionTest(unittest.TestCase):
         (parent / "memory.max").write_text(str(14*GIB))
         (parent / "memory.current").write_text(str(11*GIB))
         with patch.object(admission, "CGROUP", self.root), patch.object(admission, "pressure", return_value=1):
-            room, psi = admission.headroom(pool)
-        self.assertLessEqual(room, GIB)
-        self.assertEqual(psi, 1)
+            limits = admission.headroom(pool)
+        self.assertLessEqual(limits.room, GIB)
+        self.assertEqual(limits.psi, 1)
+
+    def test_idle_cache_and_guarded_heavy_start(self) -> None:
+        parent = self.root / "user.slice"
+        pool = parent / "pool"
+        pool.mkdir(parents=True)
+        (pool / "memory.current").write_text("6292459520")
+        (parent / "memory.high").write_text(str(56 * GIB))
+        (parent / "memory.max").write_text(str(64 * GIB))
+        (parent / "memory.current").write_text("49483001856")
+        stats = parent / "memory.stat"
+        stats.write_text("inactive_file 23651782656\nfile 29191098368\nshmem 4061843456\n"
+                         "file_dirty 4718592\nfile_writeback 0\nslab_reclaimable 7107420976\n")
+
+        def check() -> Usage:
+            return admission.sample(pool, set(), run.UNIT_MIB, self.locks, set())
+
+        with patch.object(admission, "CGROUP", self.root), \
+                patch.object(admission, "host_room", return_value=37 * GIB) as host, \
+                patch.object(admission, "pressure", return_value=0.0) as psi:
+            view = check()
+            self.assertEqual(view.room // MIB, 10153 + 8192)
+            self.assertEqual(view.start_charge(24 * GIB), 16 * GIB)
+            self.assertFalse(view.reason(24 * GIB))
+            self.assertEqual(view.start_charge(8 * GIB), 8 * GIB)
+            with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
+                    patch.object(run, "running_units", return_value=set()), \
+                    patch.object(admission, "open_pool", return_value=pool), \
+                    patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
+                self.assertEqual(run.reserve(self.heavy, 0)[0], self.heavy.units[0])
+                data = json.loads((self.locks / "admissions.jsonl").read_text())
+                self.assertEqual(data["prior_block"], "host or ancestor headroom")
+                self.assertEqual(data["start_bytes"], 16 * GIB)
+                self.assertEqual(data["memory"]["limits"]["credit"], 8 * GIB)
+            host.return_value = 24 * GIB - 1
+            self.assertIn("headroom", check().reason(24 * GIB))
+            host.return_value = 37 * GIB
+            psi.side_effect = lambda path: 1.0 if path == parent / "memory.pressure" else 0.0
+            self.assertEqual(check().room // MIB, 10153)
+            self.assertEqual(check().start_charge(24 * GIB), 24 * GIB)
+            self.assertIn("headroom", check().reason(24 * GIB))
+            psi.side_effect = None
+            psi.return_value = 5.0
+            self.assertEqual(check().reason(GIB), "memory pressure")
+            psi.return_value = 0.0
+            (parent / "memory.max").write_text(str(62 * GIB))
+            self.assertLess(check().room, 16 * GIB)
+            self.assertIn("headroom", check().reason(24 * GIB))
+            (parent / "memory.max").write_text(str(64 * GIB))
+            (parent / "memory.current").write_text(str(56 * GIB))
+            self.assertEqual(check().room, 0)
+            (parent / "memory.current").write_text(str(46 * GIB))
+            stats.write_text("invalid")
+            self.assertEqual(check().room, 10 * GIB)
+            self.assertIn("headroom", check().reason(24 * GIB))
+
+    def test_nested_credits_never_stack_or_ignore_pressure(self) -> None:
+        top = self.root / "user"
+        child = top / "agents"
+        pool = child / "pool"
+        pool.mkdir(parents=True)
+        for parent, margin, cache in ((top, 10, 20), (child, 13, 4)):
+            (parent / "memory.high").write_text(str((32 + margin) * GIB))
+            (parent / "memory.max").write_text(str(64 * GIB))
+            (parent / "memory.current").write_text(str(32 * GIB))
+            (parent / "memory.stat").write_text(f"file {cache*GIB}\ninactive_file {cache*GIB}\n"
+                                                "file_writeback 0\nfile_dirty 0\nshmem 0\n")
+        with patch.object(admission, "CGROUP", self.root), \
+                patch.object(admission, "host_room", return_value=40 * GIB), \
+                patch.object(admission, "pressure", return_value=0.0) as psi:
+            self.assertEqual(admission.headroom(pool).room, 15 * GIB)
+            psi.side_effect = lambda path: 1 if path == top / "memory.pressure" else 0
+            self.assertEqual(admission.headroom(pool).room, 10 * GIB)
+
+    def test_unavailable_sample_does_not_bypass_pool(self) -> None:
+        with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
+                patch.object(run, "running_units", return_value=set()), \
+                patch.object(admission, "open_pool", return_value=self.pool), \
+                patch.object(admission, "sample", side_effect=ValueError("invalid pressure")):
+            self.assertEqual(run.reserve(self.heavy, 0), (None, "memory sample unavailable"))
+
+    def test_credit_excludes_dirty_shmem_and_slab(self) -> None:
+        path = self.root / "memory.stat"
+        path.write_text(f"inactive_file {12*GIB}\nfile {18*GIB}\nshmem {8*GIB}\n"
+                        f"file_dirty {GIB}\nfile_writeback {GIB}\nslab_reclaimable {9*GIB}\n")
+        self.assertEqual(admission.cache_credit(self.root, 32 * GIB), 4 * GIB)
+        for bad in ("", "file -1", "inactive_file 99999999\n", "invalid 4 4"):
+            path.write_text(bad)
+            self.assertEqual(admission.cache_credit(self.root, 32 * GIB), 0)
+
+    def test_startup_keeps_peak_guard_and_other_reservations(self) -> None:
+        limits = admission.Headroom(40 * GIB, 0)
+        for current, pending, outside, allowed in ((14*GIB, 0, 0, True), (14*GIB+1, 0, 0, False),
+                                                    (10*GIB, GIB, 0, False), (11*GIB, 0, GIB, False)):
+            usage = Usage(current, pending, outside, MAX, limits.room, 0, limits=limits)
+            self.assertEqual(not usage.reason(24*GIB), allowed)
+            if outside or pending:
+                self.assertEqual(usage.start_charge(24*GIB), 24*GIB)
 
     def test_old_limits_reserved_while_smaller_jobs_can_fill_remaining_space(self) -> None:
         original = Usage(0, 0, MAX, MAX, MAX, 0, 4*GIB, True)
@@ -324,7 +421,7 @@ class AdmissionTest(unittest.TestCase):
         with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root), HOME=str(self.root)), \
                 patch.object(run, "running_units", return_value=busy), \
                 patch.object(admission, "open_pool", return_value=self.pool), \
-                patch.object(admission, "headroom", return_value=(64 * GIB, 0)), \
+                patch.object(admission, "headroom", return_value=admission.Headroom(64 * GIB, 0)), \
                 patch.object(time, "monotonic", side_effect=lambda: now), \
                 patch.object(time, "sleep", side_effect=advance), \
                 patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
@@ -370,14 +467,14 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn("슬롯", event["first_block"])
         self.assertGreaterEqual(event["sleep_ms"], 0)
 
-    def test_pool_read_failure_preserves_nominal_policy(self) -> None:
+    def test_pool_verification_failure_does_not_launch_in_inherited_slice(self) -> None:
         with patch.dict(os.environ, XDG_RUNTIME_DIR=str(self.root)), \
                 patch.object(run, "running_units", return_value={"heavy-job.scope"}), \
                 patch.object(admission, "open_pool", side_effect=ValueError("bad cap")):
             unit, error = run.reserve(run.PROFILES["xlarge-run"], 0)
             self.assertIsNone(unit)
-            self.assertIn("cannot verify pool", error)
-            self.assertIn("38 GiB", error)
+            self.assertEqual(error, "memory sample unavailable")
+            self.assertEqual(run.reserve(self.medium, 0), (None, "memory sample unavailable"))
             self.assertEqual(run.UNIT_MIB["heavy-job.scope"] * MIB, 24 * GIB)
 
 

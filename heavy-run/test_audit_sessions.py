@@ -10,6 +10,15 @@ import audit_sessions as audit
 
 
 class AuditTest(unittest.TestCase):
+    def test_guarded_memory_admissions_have_explicit_coverage(self) -> None:
+        event = {"profile": "heavy-job", "wait_ms": 8, "admitted": True, "memory": {}, "start_bytes": 16 * 1024**3}
+        report = audit.waits([event, dict(event, prior_block="host or ancestor headroom"),
+                              dict(event, admitted=False, reason="memory pressure"),
+                              {"wait_ms": 10, "admitted": True}])
+        self.assertEqual(report["memory"], {"n": 3, "reduced_starts": 2,
+                                            "admitted_over_prior_gate": {"headroom": 1}})
+        self.assertEqual(audit.classify(True, True, "auto-run: memory sample unavailable", 75), "sample")
+
     def test_admission_times_and_reason_precedence(self) -> None:
         rows: list[dict] = [
             {"admitted": True, "wait_ms": 1200, "learning": "eligible"},

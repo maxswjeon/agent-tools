@@ -29,7 +29,8 @@ WRAPPER = re.compile(r"\b(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|
 REJECTION = re.compile(
     r"(?:^|\s)(?:(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run: )?"
     r"(슬롯 \d+개가 모두 사용 중|공용 한도 38 GiB 초과|host or ancestor headroom|"
-    rf"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy|{re.escape(SPACING_REASON)})"
+    r"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy|"
+    rf"memory sample unavailable|{re.escape(SPACING_REASON)})"
 )
 LIMIT = 16 * 1024**2
 
@@ -108,7 +109,8 @@ def paths(since: float, coverage: Counter) -> Iterator[tuple[str, Path]]:
 def reason(detail: str) -> str:
     for prefix, category in (("슬롯", "slots"), ("공용 한도", "budget"), ("legacy", "legacy"),
                              ("memory pressure", "psi"), ("host or ancestor", "headroom"),
-                             ("34 GiB", "threshold"), ("admission lock", "lock"), (SPACING_REASON, "spacing")):
+                             ("34 GiB", "threshold"), ("admission lock", "lock"), ("memory sample", "sample"),
+                             (SPACING_REASON, "spacing")):
         if detail.startswith(prefix):
             return category
     return "other"
@@ -152,7 +154,7 @@ class Window:
         for key, values in self.sources.items():
             counts[key] = {"outcomes": sum(values.values()), "failed": sum(values.values()) - values["ok"],
                            "denied": sum(values[c] for c in ("slots", "budget", "legacy", "psi", "headroom",
-                                                             "threshold", "lock", "spacing")), "breakdown": values}
+                                                             "threshold", "lock", "spacing", "sample")), "breakdown": values}
         return {"commands": counts, "provider_hook_blocks": self.hooks,
                 "admissions": waits(self.admissions),
                 "by_profile": {name: waits([e for e in self.admissions if e["profile"] == base])
@@ -325,6 +327,15 @@ def waits(events: list[dict]) -> dict:
         "first_blocks": Counter(reason(e["first_block"]) for e in exact if e.get("first_block")),
         "sleep_ms": sum(e["sleep_ms"] for e in exact),
     }
+    snapshots = [e for e in events if isinstance(e.get("memory"), dict)]
+    if snapshots:
+        result["memory"] = {
+            "n": len(snapshots),
+            "reduced_starts": sum(e.get("profile") == "heavy-job" and e.get("start_bytes") == admission.HEAVY_START
+                                  and e["admitted"] for e in snapshots),
+            "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in snapshots
+                                                 if e["admitted"] and e.get("prior_block")),
+        }
     measured = [e for e in events if type(e.get("spacing_seconds")) is int
                 and type(e.get("spacing_sleep_ms")) is int]
     if measured:

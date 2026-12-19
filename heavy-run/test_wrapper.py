@@ -370,8 +370,9 @@ class WrapperTest(unittest.TestCase):
 
     def test_private_admission_diagnostics_do_not_store_arguments(self) -> None:
         self.assertEqual(self.invoke("small-run", "private-argument").returncode, 0)
-        self.assertEqual(self.invoke("heavy-run", "private-argument",
-                                     extra_env={"ACTIVE_UNITS": "heavy-job.scope"}).returncode, 75)
+        denied = self.invoke("heavy-run", "private-argument", extra_env={"ACTIVE_UNITS": "heavy-job.scope"})
+        self.assertEqual(denied.returncode, 75)
+        self.assertIn("Keep local validation local", denied.stderr)
         log = (self.runtime / "heavy-run/admissions.jsonl").read_text()
         self.assertNotIn("private", log)
         accepted, rejected = map(json.loads, log.splitlines())

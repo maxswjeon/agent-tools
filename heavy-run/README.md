@@ -19,11 +19,31 @@ own limit and zero swap. The pool measures all jobs and their children through
 **38 GiB** across sessions. Both a second 24 GiB job and four 4 GiB jobs
 are possible when their actual memory use leaves enough space.
 
-The launcher counts a request at its full limit for the first two seconds,
-subtracting memory already charged to the pool. It charges a pending lock
-in full until the new scope appears. It checks the 34 GiB threshold, keeps
-4 GiB of host MemAvailable free, checks finite ancestor high and max limits
-and pauses starts when the 10-second memory PSI `some` average reaches 5%.
+The launcher checks each new request at its full limit against both the
+38 GiB pool cap and host MemAvailable less a 4 GiB reserve. It checks
+the 34 GiB threshold and each ancestor's remaining capacity at the start
+charge. Once admitted, a job counts at its full limit for two seconds,
+less any memory already charged to the pool. A lock without a visible
+scope remains reserved in full.
+
+* At a memory PSI `some avg10` below 1% across the host, pool and limited
+  ancestors, a 24 GiB job can start at a 16 GiB charge if no other start
+  or external reservation is pending. All other profiles keep their full
+  charge. The kernel always enforces the original per-job limit.
+* Under the same pressure condition each ancestor below `memory.high`
+  gets credit for half its clean inactive file cache, capped at 8 GiB.
+  Bound inactive file bytes by non-shared file bytes and current usage,
+  then exclude dirty and writeback pages. Count no slab. Missing or
+  invalid cache data gets no credit. Use the tightest adjusted high
+  margin across ancestors, never the sum of their caches.
+* The start charge must fit every raw `memory.max` margin. If an ancestor
+  has less than 24 GiB left, the reduced charge also requires its own
+  cache estimate to cover the gap to 24 GiB. This estimate does not
+  force reclaim or guarantee that the full peak will fit later.
+* From 1% PSI onward, apply full charges and no cache credit. At 5%,
+  pause starts. Retry unavailable measurements on a verified pool
+  within the normal wait budget.
+
 If several jobs grow together, the kernel may terminate a job in the pool,
 including one that started earlier. Check for partial writes before retrying.
 
@@ -39,9 +59,10 @@ the remainder using a verified runtime MemoryMax. The allocator never
 lowers the child limit while populated. When no external jobs remain, new
 scopes go straight into the pool. If the child cannot be verified, only
 jobs fitting by nominal limits are eligible. If a caller would leave a
-constrained slice, or the shared pool is unavailable, the inherited slice
+constrained slice, or no shared pool is configured, the inherited slice
 uses the prior reservation policy with two medium slots and one 2xlarge
-slot. A failed user manager inventory stops the launch.
+slot. A failed user manager inventory stops the launch. A verification
+error on a configured pool keeps the request pending within the wait budget.
 
 `light-run` remains an alias for `small-run`, and `heavy-run` for
 `2xlarge-run`. These pairs share the original `light-job` and `heavy-job`
@@ -115,6 +136,8 @@ To tune it, put an integer from 2 to 5 in the owner-only regular file
 settings use five seconds. Changes apply to new requests only.
 
 On timeout the wrapper prints the reason and exits with status 75.
+Keep local validation pending until it can run locally. Never skip a
+check or move the work to another host to get around admission.
 A child program can also return 75, so
 check the diagnostic before retrying. If the sandbox denies user bus access, request
 approval for the wrapped command. Check for partial writes after OOM before
@@ -363,7 +386,15 @@ solely for start spacing. The audit's `by_profile.2xlarge.spacing.seconds`
 counts requests by configured interval. It excludes older entries without
 these fields. `admitted_after_wait` and `denied_after_wait` count outcomes
 after a spacing delay. Only `reasons.spacing` counts final spacing refusals.
-Older entries have only total admission time. The log resets at 1 MiB and
+For sampled requests, `memory` records the final pool snapshot in bytes,
+PSI, raw ancestor margins, host room after the reserve and effective cache
+credit. `start_bytes` gives the charge. For admissions, `prior_block`
+rechecks that same snapshot at full charge without credit. The audit's
+`memory.n` counts measured requests, `reduced_starts` counts actual grants
+at 16 GiB for a 24 GiB profile, and `admitted_over_prior_gate` counts grants
+by the previous blocking reason. A later retry could also have succeeded
+under the old policy. Older entries may lack these measurements.
+The log resets at 4 MiB and
 omits command arguments. An admission precedes command execution and
 does not imply a successful launch. The `--stats` report
 keeps the original unit keys and identifies the canonical command in each
