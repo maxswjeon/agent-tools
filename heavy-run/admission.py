@@ -16,7 +16,10 @@ MAX = 38 * GIB
 START_SECONDS = 2
 HEAVY = 24 * GIB
 HEAVY_START = 16 * GIB
+MODERATE_START = 20 * GIB
 CALM_PSI = 1.0
+MODERATE_PSI = 3.0
+POLICY = "psi-tiers-v1"
 CGROUP = Path("/sys/fs/cgroup")
 CONFIG = Path(__file__).with_name("pool-name")
 UNIT = """[Unit]
@@ -171,8 +174,10 @@ def host_room() -> int:
     return max(0, int(available.split()[1]) * 1024 - 4 * GIB)
 
 
-def cache_credit(path: Path, current: int) -> int:
+def cache_credit(path: Path, current: int, psi: float) -> int:
     """Estimate a portion of clean, inactive disk cache. No slab or shmem."""
+    if psi >= MODERATE_PSI:
+        return 0
     try:
         stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
         inactive, file, shared, dirty, writeback = (
@@ -182,7 +187,8 @@ def cache_credit(path: Path, current: int) -> int:
     if min(inactive, file, shared, dirty, writeback) < 0:
         return 0
     clean = min(inactive, file - shared, current) - dirty - writeback
-    return min(8 * GIB, max(0, clean) // 2)
+    credit = min(8 * GIB, max(0, clean) // 2)
+    return credit if psi < CALM_PSI else credit // 2
 
 
 @dataclass(frozen=True)
@@ -218,14 +224,14 @@ def headroom(pool: Path) -> Headroom:
         credit = 0
         if high != "max":
             margin = int(high) - current
-            if margin > 0 and psi < CALM_PSI:
-                credit = cache_credit(parent, current)
+            if margin > 0:
+                credit = cache_credit(parent, current, psi)
             soft_rooms.append(margin)
             adjusted.append(margin + credit)
         if hard != "max":
             free = int(hard) - current
             hard_rooms.append(free)
-            # A 16 GiB start must fit without reclaim. Require evidence that
+            # A reduced start must fit without reclaim. Require evidence that
             # a subsequent climb to 24 GiB could also fit on this ancestor.
             if free < HEAVY and credit < HEAVY - free:
                 peak_safe = False
@@ -248,9 +254,9 @@ class Usage:
     unseen: int = 0
 
     def start_charge(self, request: int) -> int:
-        if (request == HEAVY and not self.outside and not self.pending and self.psi < CALM_PSI
+        if (request == HEAVY and not self.outside and not self.pending and self.psi < MODERATE_PSI
                 and self.limits and self.limits.peak_safe and self.limits.host >= request):
-            return HEAVY_START
+            return HEAVY_START if self.psi < CALM_PSI else MODERATE_START
         return request
 
     def reason(self, request: int) -> str:

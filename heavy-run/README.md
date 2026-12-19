@@ -26,12 +26,20 @@ charge. Once admitted, a job counts at its full limit for two seconds,
 less any memory already charged to the pool. A lock without a visible
 scope remains reserved in full.
 
-* At a memory PSI `some avg10` below 1% across the host, pool and limited
-  ancestors, a 24 GiB job can start at a 16 GiB charge if no other start
-  or external reservation is pending. All other profiles keep their full
-  charge. The kernel always enforces the original per-job limit.
-* Under the same pressure condition each ancestor below `memory.high`
-  gets credit for half its clean inactive file cache, capped at 8 GiB.
+The highest memory PSI `some avg10` across the host, pool and limited
+ancestors determines the start charge and cache allowance.
+
+| Memory PSI | Eligible 24 GiB start | Clean inactive file cache per ancestor |
+|---|---:|---:|
+| Below 1% | 16 GiB | 50% up to 8 GiB |
+| At least 1% and below 3% | 20 GiB | 25% up to 4 GiB |
+| At least 3% and below 5% | 24 GiB | None |
+| At least 5% | Pause all starts | None |
+
+* A pending start or external reservation keeps the full 24 GiB charge.
+  Other profiles keep their full charge in every band. The kernel always
+  enforces the original per-job limit.
+* Apply cache credit only when the ancestor is below `memory.high`.
   Bound inactive file bytes by non-shared file bytes and current usage,
   then exclude dirty and writeback pages. Count no slab. Missing or
   invalid cache data gets no credit. Use the tightest adjusted high
@@ -40,9 +48,8 @@ scope remains reserved in full.
   has less than 24 GiB left, the reduced charge also requires its own
   cache estimate to cover the gap to 24 GiB. This estimate does not
   force reclaim or guarantee that the full peak will fit later.
-* From 1% PSI onward, apply full charges and no cache credit. At 5%,
-  pause starts. Retry unavailable measurements on a verified pool
-  within the normal wait budget.
+* Retry unavailable measurements on a verified pool within the normal
+  wait budget.
 
 If several jobs grow together, the kernel may terminate a job in the pool,
 including one that started earlier. Check for partial writes before retrying.
@@ -390,9 +397,13 @@ For sampled requests, `memory` records the final pool snapshot in bytes,
 PSI, raw ancestor margins, host room after the reserve and effective cache
 credit. `start_bytes` gives the charge. For admissions, `prior_block`
 rechecks that same snapshot at full charge without credit. The audit's
-`memory.n` counts measured requests, `reduced_starts` counts actual grants
-at 16 GiB for a 24 GiB profile, and `admitted_over_prior_gate` counts grants
-by the previous blocking reason. A later retry could also have succeeded
+`memory.n` counts measured requests, `reduced_starts` counts 24 GiB grants
+charged at 16 or 20 GiB, and `admitted_over_prior_gate` counts grants
+by the blocking reason at full charge without cache credit.
+`memory.moderate_psi` includes only `psi-tiers-v1` samples with PSI at
+least 1% and below 3%. It counts requests, denials, 20 GiB starts and
+grants that would have been blocked at that moment by the preceding policy.
+These are subsets of the totals. A later retry could also have succeeded
 under the old policy. Older entries may lack these measurements.
 The log resets at 4 MiB and
 omits command arguments. An admission precedes command execution and

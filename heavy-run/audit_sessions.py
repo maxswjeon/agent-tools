@@ -329,13 +329,26 @@ def waits(events: list[dict]) -> dict:
     }
     snapshots = [e for e in events if isinstance(e.get("memory"), dict)]
     if snapshots:
+        grants = [e for e in snapshots if e["admitted"]]
+        moderate = [e for e in snapshots if e.get("policy") == admission.POLICY
+                    and isinstance(psi := e["memory"].get("psi"), (int, float))
+                    and admission.CALM_PSI <= psi < admission.MODERATE_PSI]
         result["memory"] = {
             "n": len(snapshots),
-            "reduced_starts": sum(e.get("profile") == "heavy-job" and e.get("start_bytes") == admission.HEAVY_START
-                                  and e["admitted"] for e in snapshots),
-            "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in snapshots
-                                                 if e["admitted"] and e.get("prior_block")),
+            "reduced_starts": sum(e.get("profile") == "heavy-job" and
+                                  e.get("start_bytes") in (admission.HEAVY_START, admission.MODERATE_START)
+                                  for e in grants),
+            "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in grants if e.get("prior_block")),
         }
+        if any(e.get("policy") == admission.POLICY for e in snapshots):
+            result["memory"]["moderate_psi"] = {
+                "n": len(moderate),
+                "denied": sum(not e["admitted"] for e in moderate),
+                "starts_at_20g": sum(e["admitted"] and e.get("profile") == "heavy-job"
+                                     and e.get("start_bytes") == admission.MODERATE_START for e in moderate),
+                "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in moderate
+                                                     if e["admitted"] and e.get("prior_block")),
+            }
     measured = [e for e in events if type(e.get("spacing_seconds")) is int
                 and type(e.get("spacing_sleep_ms")) is int]
     if measured:

@@ -36,6 +36,20 @@ class AuditTest(unittest.TestCase):
         self.assertEqual((report["p50_ms"], report["p95_ms"], report["sleep_ms"]), (1200, 10006, 9800))
         self.assertIsNone(audit.waits([])["p95_ms"])
 
+    def test_moderate_pressure_keeps_old_snapshots_out_of_new_policy_counts(self) -> None:
+        event = {"profile": "heavy-job", "wait_ms": 8, "admitted": True, "start_bytes": 20 * 1024**3,
+                 "memory": {"psi": 1.0}, "policy": "psi-tiers-v1", "prior_block": "34 GiB admission threshold"}
+        rows = [event, dict(event, profile="medium-job", start_bytes=4 * 1024**3, memory={"psi": 2.99},
+                            prior_block="host or ancestor headroom"),
+                dict(event, admitted=False, reason="host or ancestor headroom"),
+                dict(event, memory={"psi": 3.0}, start_bytes=24 * 1024**3, prior_block=""),
+                dict(event, memory={"psi": 0.99}, start_bytes=16 * 1024**3),
+                {"profile": "heavy-job", "wait_ms": 10, "admitted": True, "memory": {"psi": 2.0}}]
+        data = audit.waits(rows)["memory"]
+        self.assertEqual((data["n"], data["reduced_starts"]), (6, 2))
+        self.assertEqual(data["moderate_psi"], {"n": 3, "denied": 1, "starts_at_20g": 1,
+                                               "admitted_over_prior_gate": {"threshold": 1, "headroom": 1}})
+
     def test_do_not_label_ordinary_failures_or_printed_logs_as_capacity(self) -> None:
         text = "medium-run: 34 GiB admission threshold (wait=10s)"
         self.assertEqual(audit.classify(True, True, text, 75), "threshold")

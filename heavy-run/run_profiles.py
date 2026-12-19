@@ -206,7 +206,7 @@ def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
         event.update(spacing_seconds=spacing, spacing_sleep_ms=round(spacing_slept * 1000))
     if view and view.limits:
         request = profile.mib * admission.MIB
-        event.update(memory=asdict(view), start_bytes=view.start_charge(request))
+        event.update(policy=admission.POLICY, memory=asdict(view), start_bytes=view.start_charge(request))
         if unit:
             high = view.limits.high
             raw = view.room if high is None else max(0, min(view.room, high - view.unseen))
