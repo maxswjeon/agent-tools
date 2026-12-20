@@ -31,9 +31,9 @@ ancestors determines the start charge and cache allowance.
 
 | Memory PSI | Eligible 24 GiB start | Clean inactive file cache |
 |---|---:|---:|
-| Below 1% | 16 GiB | 50% for each eligible ancestor and the pool |
-| At least 1% and below 3% | 20 GiB | 25% up to 4 GiB for ancestor high and peak checks only |
-| At least 3% and below 5% | 24 GiB | None |
+| Below 1% | 16 GiB | Leave the smaller of 25% and 2 GiB in cache |
+| At least 1% and below 3% | 20 GiB | Count 75% |
+| At least 3% and below 5% | 24 GiB | Count 50% |
 | At least 5% | Pause all starts | None |
 
 * A pending start or external reservation keeps the full 24 GiB charge.
@@ -45,14 +45,16 @@ ancestors determines the start charge and cache allowance.
   dirty and writeback bytes. Leave at least the larger of `memory.min` and
   `memory.low` out of this estimate. Slab, missing or malformed data and
   groups at or above their high limit receive no credit.
-* At low pressure the pool subtracts only its own credit from
+* The same cache estimate applies to idle and busy groups. Below 1% PSI,
+  a group with 40 GiB of clean inactive cache can count up to 38 GiB.
+  A group with 4 GiB can count up to 3 GiB. This keeps the estimate
+  from growing when pressure rises across a threshold.
+* The pool subtracts only its own credit from
   `memory.current` for both thresholds. Pending starts, unseen locks and
-  external reservations disable this subtraction. With no busy slots
-  and `populated 0` in the pool's `cgroup.events`, reserve the smaller
-  of half the clean cache and 4 GiB, still respecting memory protection.
-  This allows reuse of cache left by a finished scan. Each ancestor uses
-  its own credit against high and, with at least 4 GiB of raw hard
-  margin, max. Take the smallest adjusted margin across all boundaries.
+  external reservations disable this subtraction. Each ancestor uses
+  its own credit against high. For max, add credit only below 1% PSI
+  with at least 4 GiB of raw hard margin. Take the smallest adjusted
+  margin across all boundaries.
   A parent's cache includes its children's cache. Never sum those credits.
 * A reduced start requires every ancestor's hard margin plus its own
   eligible cache to cover the full 24 GiB peak. At 1% PSI or above the
@@ -425,12 +427,12 @@ rechecks that same snapshot at full charge without credit. The audit's
 `memory.n` counts measured requests, `reduced_starts` counts 24 GiB grants
 charged at 16 or 20 GiB, and `admitted_over_prior_gate` counts grants
 by the blocking reason at full charge without cache credit.
-`memory.moderate_psi` includes `psi-tiers-v1` and `cache-aware-v2` samples with PSI at
+`memory.moderate_psi` includes `psi-tiers-v1`, `cache-aware-v2` and `cache-tiers-v3` samples with PSI at
 least 1% and below 3%. It counts requests, denials, 20 GiB starts and
-grants that would have been blocked at that moment by the preceding policy.
+grants that would have been blocked at that moment at full charge without credit.
 These are subsets of the totals. A later retry could also have succeeded
 under the old policy. Older entries may lack these measurements.
-For `cache-aware-v2`, `--status` separates the raw ancestor margins,
+For `cache-aware-v2` and `cache-tiers-v3`, `--status` separates the raw ancestor margins,
 `high_credit`, `max_credit` and `pool_credit` in MiB. The audit's
 `memory.cache_aware` counts grants where the full request exceeded a
 raw ancestor max margin and grants requiring the pool cache discount.

@@ -195,19 +195,19 @@ class AdmissionTest(unittest.TestCase):
                 patch.object(admission, "host_room", return_value=57250 * MIB) as host, \
                 patch.object(admission, "pressure", return_value=0.0) as psi:
             view = check()
-            self.assertEqual(view.room, 610 * MIB + 22 * GIB)
+            self.assertEqual(view.room, 610 * MIB + 42 * GIB)
             self.assertEqual(view.start_charge(24 * GIB), 16 * GIB)
             self.assertFalse(view.reason(24 * GIB))
             self.assertFalse(view.reason(8 * GIB))
             self.assertIsNotNone(view.limits)
             assert view.limits
             self.assertEqual(view.limits.hard, 8802 * MIB)
-            self.assertEqual(view.limits.hard_credit, 22 * GIB)
+            self.assertEqual(view.limits.hard_credit, 42 * GIB)
             host.return_value = 24 * GIB - 1
             self.assertIn("headroom", check().reason(24 * GIB))
             host.return_value = 57250 * MIB
             psi.return_value = 1.0
-            self.assertEqual(check().room, 610 * MIB + 4 * GIB)
+            self.assertEqual(check().room, 8802 * MIB)  # Raw max still binds at 1% PSI.
             self.assertIn("headroom", check().reason(24 * GIB))
             psi.return_value = 0.0
             (parent / "memory.max").write_text(str(60 * GIB - 611 * MIB))
@@ -217,14 +217,14 @@ class AdmissionTest(unittest.TestCase):
             self.assertEqual(check().room, 610 * MIB)
 
     def test_pool_uses_only_its_own_cache_and_keeps_the_full_job_limit(self) -> None:
-        (self.pool / "memory.current").write_text(str(20 * GIB))
+        (self.pool / "memory.current").write_text(str(24 * GIB))
         stats = self.cache_stats(self.pool)
         stats.write_text(f"file {12*GIB}\ninactive_file {12*GIB}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
         with patch.object(admission, "headroom", return_value=admission.Headroom(MAX, 0)) as limits:
             def check() -> Usage:
                 return admission.sample(self.pool, set(), run.UNIT_MIB, self.locks, set())
 
-            self.assertEqual(check().pool_credit, 6 * GIB)
+            self.assertEqual(check().pool_credit, 10 * GIB)
             self.assertFalse(check().reason(24 * GIB))
             unit = "medium-job.scope"
             def busy(active: set[str]) -> Usage:
@@ -236,43 +236,68 @@ class AdmissionTest(unittest.TestCase):
             (self.pool / unit / "memory.current").write_text("0")
             (self.locks / f"{unit}.lock").write_text(str(time.monotonic()))
             self.assertEqual(busy({unit}).pool_credit, 0)
-            (self.pool / "memory.current").write_text(str(20 * GIB + 1))
+            (self.pool / "memory.current").write_text(str(24 * GIB + 1))
             self.assertIn("38 GiB", check().reason(24 * GIB))
             (self.pool / "memory.current").write_text(str(HIGH))
             self.assertIn("threshold", check().reason(GIB))
-            (self.pool / "memory.current").write_text(str(20 * GIB))
+            (self.pool / "memory.current").write_text(str(24 * GIB))
             limits.return_value = admission.Headroom(MAX, 1)
-            self.assertEqual(check().pool_credit, 0)
+            self.assertEqual(check().pool_credit, 9 * GIB)
             self.assertIn("38 GiB", check().reason(24 * GIB))
             limits.return_value = admission.Headroom(MAX, 0)
             stats.unlink()
             self.assertIn("38 GiB", check().reason(24 * GIB))
 
-    def test_idle_pool_after_history_scan_requires_both_idle_signals(self) -> None:
+    def test_history_cache_is_eligible_with_or_without_a_running_job(self) -> None:
         (self.pool / "memory.current").write_text(str(21837 * MIB))
         self.cache_stats(self.pool).write_text(
             "file 15739600896\ninactive_file 15145799680\nfile_dirty 0\nfile_writeback 0\n"
             "shmem 52658176\nslab_reclaimable 7146278880\n")
-        events = self.pool / "cgroup.events"
         with patch.object(admission, "headroom", return_value=admission.Headroom(MAX, 0)) as limits:
             def check() -> Usage:
                 return admission.sample(self.pool, set(), run.UNIT_MIB, self.locks, set())
 
-            self.assertIn("38 GiB", check().reason(24 * GIB))
-            for value in ("populated 1", "populated 00", "invalid"):
-                events.write_text(value)
-                self.assertIn("38 GiB", check().reason(24 * GIB))
-            events.write_text("populated 0\nfrozen 0\n")
-            self.assertEqual(check().pool_credit, 15145799680 - 4 * GIB)
+            self.assertEqual(check().pool_credit, 15145799680 - 2 * GIB)
             self.assertFalse(check().reason(24 * GIB))
             unit = "medium-job.scope"
             (self.pool / unit).mkdir()
             (self.pool / unit / "memory.current").write_text("0")
             (self.locks / f"{unit}.lock").write_text(str(time.monotonic() - 10))
             busy = admission.sample(self.pool, {unit}, run.UNIT_MIB, self.locks, {unit})
-            self.assertIn("38 GiB", busy.reason(24 * GIB))
-            limits.return_value = admission.Headroom(MAX, 1)
-            self.assertEqual(check().pool_credit, 0)
+            self.assertEqual(busy.pool_credit, check().pool_credit)
+            self.assertFalse(busy.reason(24 * GIB))
+            for psi, credit, allowed in ((1, 15145799680 * 3 // 4, True),
+                                         (3, 15145799680 // 2, False), (5, 0, False)):
+                limits.return_value = admission.Headroom(MAX, psi)
+                self.assertEqual(check().pool_credit, credit)
+                self.assertEqual(not check().reason(24 * GIB), allowed)
+
+    def test_credit_monotone_across_psi_and_cache_sizes(self) -> None:
+        stat = self.cache_stats(self.pool)
+        for clean in (0, 1, 3, GIB, 4 * GIB, 8 * GIB - 1, 8 * GIB, 8 * GIB + 1, 40 * GIB):
+            stat.write_text(f"file {clean}\ninactive_file {clean}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
+            calm = max(clean * 3 // 4, clean - 2 * GIB)
+            expected = [calm, calm, clean * 3 // 4, clean * 3 // 4, clean // 2, clean // 2, 0]
+            actual = [admission.cache_credit(self.pool, clean, psi) for psi in (0, 0.99, 1, 2.99, 3, 4.99, 5)]
+            with self.subTest(clean=clean):
+                self.assertEqual(actual, expected)
+                self.assertEqual(actual, sorted(actual, reverse=True))
+
+    def test_pool_keeps_pending_and_external_reservations_at_all_pressures(self) -> None:
+        (self.pool / "memory.current").write_text(str(26 * GIB))
+        self.cache_stats(self.pool).write_text(
+            f"file {18*GIB}\ninactive_file {18*GIB}\nshmem 0\nfile_dirty 0\nfile_writeback 0\n")
+        unit = "medium-job.scope"
+        (self.pool / unit).mkdir()
+        (self.pool / unit / "memory.current").write_text(str(GIB))
+        (self.locks / f"{unit}.lock").write_text(str(time.monotonic()))
+        for psi in (0, 1, 3, 5):
+            with self.subTest(psi=psi), patch.object(admission, "headroom", return_value=admission.Headroom(MAX, psi)), \
+                    patch.object(admission, "legacy_memory", side_effect=[(0, 0), (8 * GIB, GIB)]):
+                for name in (unit, "large-job.scope"):
+                    usage = admission.sample(self.pool, {name}, run.UNIT_MIB, self.locks, {name})
+                    self.assertEqual(usage.pool_credit, 0)
+                    self.assertTrue(usage.reason(24 * GIB))
 
     def test_nested_hard_margins_never_borrow_another_groups_cache(self) -> None:
         top = self.root / "user"
@@ -289,7 +314,7 @@ class AdmissionTest(unittest.TestCase):
                 patch.object(admission, "host_room", return_value=40 * GIB), \
                 patch.object(admission, "pressure", return_value=0.0):
             limits = admission.headroom(pool)
-            self.assertEqual((limits.hard, limits.room), (8 * GIB, 11 * GIB))
+            self.assertEqual((limits.hard, limits.room), (8 * GIB, 11 * GIB + 512 * MIB))
             self.assertFalse(limits.peak_safe)
             (child / "memory.stat").unlink()
             self.assertEqual(admission.headroom(pool).room, 10 * GIB)
@@ -313,7 +338,7 @@ class AdmissionTest(unittest.TestCase):
                 patch.object(admission, "host_room", return_value=37 * GIB) as host, \
                 patch.object(admission, "pressure", return_value=0.0) as psi:
             view = check()
-            credit = (23651782656 - 4718592) // 2
+            credit = 23651782656 - 4718592 - 2 * GIB
             self.assertEqual(view.room, 56 * GIB - 49483001856 + credit)
             self.assertEqual(view.start_charge(24 * GIB), 16 * GIB)
             self.assertFalse(view.reason(24 * GIB))
@@ -334,9 +359,9 @@ class AdmissionTest(unittest.TestCase):
             self.assertIn("headroom", check().reason(24 * GIB))
             host.return_value = 37 * GIB
             psi.side_effect = lambda path: 1.0 if path == parent / "memory.pressure" else 0.0
-            self.assertEqual(check().room // MIB, 10153 + 4096)
-            # Raw max margin plus 4 GiB of credit cannot cover a 24 GiB peak.
-            self.assertEqual(check().start_charge(24 * GIB), 24 * GIB)
+            self.assertEqual(check().room, 64 * GIB - 49483001856)
+            # Hard margin is below the moderate start charge even with ample cache.
+            self.assertEqual(check().start_charge(24 * GIB), 20 * GIB)
             self.assertIn("headroom", check().reason(24 * GIB))
             psi.side_effect = None
             psi.return_value = 5.0
@@ -369,11 +394,11 @@ class AdmissionTest(unittest.TestCase):
         with patch.object(admission, "CGROUP", self.root), \
                 patch.object(admission, "host_room", return_value=40 * GIB), \
                 patch.object(admission, "pressure", return_value=0.0) as psi:
-            self.assertEqual(admission.headroom(pool).room, 15 * GIB)
+            self.assertEqual(admission.headroom(pool).room, 16 * GIB)
             psi.side_effect = lambda path: 1 if path == top / "memory.pressure" else 0
-            self.assertEqual(admission.headroom(pool).room, 14 * GIB)
+            self.assertEqual(admission.headroom(pool).room, 16 * GIB)
             psi.side_effect = lambda path: 3 if path == top / "memory.pressure" else 0
-            self.assertEqual(admission.headroom(pool).room, 10 * GIB)
+            self.assertEqual(admission.headroom(pool).room, 15 * GIB)
 
     def test_pressure_bands_replay_idle_24g_refusal(self) -> None:
         # No running jobs, 3,532 MiB pool charge and 22,953 MiB high margin.
@@ -390,15 +415,19 @@ class AdmissionTest(unittest.TestCase):
                 patch.object(admission, "host_room", return_value=39 * GIB), \
                 patch.object(admission, "pressure") as pressure:
             for psi, start, credit, blocked in (
-                (0.99, 16, 10, ""), (1.0, 20, 4, ""), (1.27, 20, 4, ""), (2.99, 20, 4, ""),
-                (3.0, 24, 0, "host or ancestor headroom"), (4.99, 24, 0, "host or ancestor headroom"),
+                (0.99, 16, 18, ""), (1.0, 20, 15, ""), (1.27, 20, 15, ""), (2.99, 20, 15, ""),
+                (3.0, 24, 10, ""), (4.99, 24, 10, ""),
                 (5.0, 24, 0, "memory pressure"),
             ):
                 with self.subTest(psi=psi):
                     pressure.side_effect = lambda path, value=psi: value if path == parent / "memory.pressure" else 0.0
                     view = admission.sample(pool, set(), run.UNIT_MIB, self.locks, set())
                     self.assertEqual(view.start_charge(24 * GIB), start * GIB)
-                    self.assertEqual(view.room, 22953 * MIB + credit * GIB)
+                    assert view.limits
+                    self.assertEqual(view.limits.credit, credit * GIB)
+                    self.assertEqual(view.limits.hard_credit, credit * GIB if psi < 1 else 0)
+                    self.assertEqual(view.room, min(39 * GIB, 22953 * MIB + credit * GIB,
+                                                    64 * GIB if psi < 1 else 22953 * MIB + 8 * GIB))
                     self.assertEqual(view.reason(24 * GIB), blocked)
                     self.assertEqual(view.start_charge(16 * GIB), 16 * GIB)
                     if psi == 1.27:
@@ -408,7 +437,7 @@ class AdmissionTest(unittest.TestCase):
                                 patch.object(os, "dup", return_value=999), patch.object(os, "set_inheritable"):
                             self.assertEqual(run.reserve(self.heavy, 0)[0], self.heavy.units[0])
                             data = json.loads((self.locks / "admissions.jsonl").read_text())
-                            self.assertEqual(data["policy"], "cache-aware-v2")
+                            self.assertEqual(data["policy"], "cache-tiers-v3")
                             self.assertEqual(data["start_bytes"], 20 * GIB)
                             self.assertEqual(data["prior_block"], "host or ancestor headroom")
 
@@ -429,7 +458,7 @@ class AdmissionTest(unittest.TestCase):
         with patch.object(admission, "CGROUP", self.root), \
                 patch.object(admission, "host_room", return_value=24 * GIB) as host, \
                 patch.object(admission, "pressure", return_value=2.0):
-            self.assertEqual(check().room, 20 * GIB)
+            self.assertEqual(check().room, 22 * GIB)
             self.assertFalse(check(14 * GIB).reason(24 * GIB))
             self.assertIn("38 GiB", check(14 * GIB + 1).reason(24 * GIB))
             self.assertIn("headroom", check(pending=1).reason(24 * GIB))
@@ -437,7 +466,11 @@ class AdmissionTest(unittest.TestCase):
             host.return_value -= 1
             self.assertIn("headroom", check().reason(24 * GIB))
             host.return_value += 1
+            (parent / "memory.high").write_text("max")
+            self.assertEqual(check().room, 22 * GIB)
+            self.assertEqual(check().start_charge(24 * GIB), 20 * GIB)
             (parent / "memory.max").write_text(str(54 * GIB - 1))
+            (parent / "memory.low").write_text(str(6 * GIB))
             self.assertEqual(check().start_charge(24 * GIB), 24 * GIB)
             self.assertIn("headroom", check().reason(24 * GIB))
 
@@ -452,9 +485,9 @@ class AdmissionTest(unittest.TestCase):
         path = self.cache_stats(self.root)
         path.write_text(f"inactive_file {12*GIB}\nfile {18*GIB}\nshmem {8*GIB}\n"
                         f"file_dirty {GIB}\nfile_writeback {GIB}\nslab_reclaimable {9*GIB}\n")
-        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 0), 4 * GIB)
-        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 1), 2 * GIB)
-        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 3), 0)
+        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 0), 6 * GIB)
+        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 1), 6 * GIB)
+        self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 3), 4 * GIB)
         for field in ("memory.low", "memory.min"):
             (self.root / field).write_text(str(7 * GIB))
             self.assertEqual(admission.cache_credit(self.root, 32 * GIB, 0), GIB)

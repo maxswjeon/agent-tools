@@ -19,7 +19,9 @@ HEAVY_START = 16 * GIB
 MODERATE_START = 20 * GIB
 CALM_PSI = 1.0
 MODERATE_PSI = 3.0
-POLICY = "cache-aware-v2"
+PAUSE_PSI = 5.0
+POLICY = "cache-tiers-v3"
+CACHE_RESERVE = 2 * GIB
 RESERVE = 4 * GIB
 CGROUP = Path("/sys/fs/cgroup")
 CONFIG = Path(__file__).with_name("pool-name")
@@ -175,9 +177,9 @@ def host_room() -> int:
     return max(0, int(available.split()[1]) * 1024 - RESERVE)
 
 
-def cache_credit(path: Path, current: int, psi: float, *, idle: bool = False) -> int:
+def cache_credit(path: Path, current: int, psi: float) -> int:
     """Estimate a portion of clean, inactive disk cache. No slab or shmem."""
-    if psi >= MODERATE_PSI:
+    if psi >= PAUSE_PSI:
         return 0
     try:
         stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
@@ -191,20 +193,12 @@ def cache_credit(path: Path, current: int, psi: float, *, idle: bool = False) ->
     # shmem is on the anon LRU. Bound the file LRU by non-shared file
     # bytes, then leave at least the group's protection out of the estimate.
     clean = max(0, min(inactive, file - shared, current) - dirty - writeback)
-    credit = clean // 2 if psi < CALM_PSI else min(4 * GIB, clean // 4)
-    if idle and psi < CALM_PSI:
-        # Completed scans can leave many GiB of clean cache, with no live
-        # working set in the pool. Keep half or 4 GiB, whichever is smaller.
-        credit = max(credit, clean - RESERVE)
+    credit = clean // 2 if psi >= MODERATE_PSI else clean * 3 // 4
+    if psi < CALM_PSI:
+        # Keep up to 2 GiB. Small caches retain the 75% floor so credit
+        # never increases when pressure crosses the 1% boundary.
+        credit = max(credit, clean - CACHE_RESERVE)
     return min(credit, max(0, clean - protected))
-
-
-def unpopulated(pool: Path) -> bool:
-    try:
-        events = (pool / "cgroup.events").read_text().splitlines()
-    except (OSError, ValueError):
-        return False
-    return [line for line in events if line.startswith("populated")] == ["populated 0"]
 
 
 @dataclass(frozen=True)
@@ -241,7 +235,7 @@ def headroom(pool: Path) -> Headroom:
     for parent, high, hard, current in ancestors:
         # At or above memory.high the kernel is already throttling this group.
         credit = 0
-        if (high == "max" and psi < CALM_PSI) or (high != "max" and current < int(high)):
+        if high == "max" or current < int(high):
             credit = cache_credit(parent, current, psi)
         if high != "max":
             margin = int(high) - current
@@ -283,7 +277,7 @@ class Usage:
         return request
 
     def reason(self, request: int) -> str:
-        if self.psi >= 5:
+        if self.psi >= PAUSE_PSI:
             return "memory pressure"
         start = self.start_charge(request)
         if self.pending + start > self.room:
@@ -339,8 +333,8 @@ def sample(pool: Path, busy: set[str], caps: dict[str, int], directory: Path,
     reserved, observed = legacy_memory(legacy)
     nominal = sum(caps[u] for u in busy if u not in legacy) * MIB + reserved
     pool_credit = 0
-    if limits.psi < CALM_PSI and current < HIGH and not (pending or legacy or unseen):
-        pool_credit = cache_credit(pool, current, limits.psi, idle=not busy and unpopulated(pool))
+    if current < HIGH and not (pending or legacy or unseen):
+        pool_credit = cache_credit(pool, current, limits.psi)
     return Usage(current, pending, reserved + unseen, nominal,
                  max(0, limits.room - unseen), limits.psi, observed + unseen, bridge and bool(legacy),
                  limits, unseen, pool_credit)

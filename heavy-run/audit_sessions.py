@@ -364,7 +364,8 @@ def waits(events: list[dict]) -> dict:
     snapshots = [e for e in events if isinstance(e.get("memory"), dict)]
     if snapshots:
         grants = [e for e in snapshots if e["admitted"]]
-        tiered = [e for e in snapshots if e.get("policy") in ("psi-tiers-v1", admission.POLICY)]
+        cache_policies = ("cache-aware-v2", admission.POLICY)
+        tiered = [e for e in snapshots if e.get("policy") in ("psi-tiers-v1", *cache_policies)]
         moderate = [e for e in tiered
                     if isinstance(psi := e["memory"].get("psi"), (int, float))
                     and admission.CALM_PSI <= psi < admission.MODERATE_PSI]
@@ -384,7 +385,7 @@ def waits(events: list[dict]) -> dict:
                 "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in moderate
                                                      if e["admitted"] and e.get("prior_block")),
             }
-        cached = [e for e in snapshots if e.get("policy") == admission.POLICY]
+        cached = [e for e in tiered if e.get("policy") in cache_policies]
         if cached:
             result["memory"]["cache_aware"] = {
                 "n": len(cached), "denied": sum(not e["admitted"] for e in cached),
