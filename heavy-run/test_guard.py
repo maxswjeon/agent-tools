@@ -2,8 +2,10 @@
 import json
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import guard
 
@@ -95,6 +97,43 @@ PASS = [
 
 
 class GuardTest(unittest.TestCase):
+    def test_private_block_evidence_does_not_change_decisions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("run_profiles.runtime_dir", return_value=Path(tmp)):
+            path = Path(tmp) / "guard-blocks.jsonl"
+            for cmd in ("small-run python private.py", "python private.py", "true | python private.py",
+                        "2xlarge-run python private.py", "echo harmless"):
+                event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
+                self.assertEqual(guard.decision(event, record=True), guard.decision(event))
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            records = [json.loads(s) for s in path.read_text().splitlines()]
+            self.assertEqual([r["outer"] for r in records], [2, 0, -1])
+            for row in records:
+                self.assertEqual(set(row), {"time", "policy", "outer", "required", "measured"})
+                self.assertEqual((row["policy"], row["required"], row["measured"]), (4, 6, False))
+                self.assertIs(type(row["time"]), int)
+
+    def test_block_diagnostics_are_bounded_and_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("run_profiles.runtime_dir", return_value=Path(tmp)):
+            path = Path(tmp) / "guard-blocks.jsonl"
+            original = Path(tmp) / "unrelated"
+            original.write_bytes(b"original")
+            path.symlink_to(original)
+            event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pytest"}}
+            expected = guard.decision(event)
+            self.assertEqual(guard.decision(event, record=True), expected)
+            self.assertEqual(original.read_bytes(), b"original")
+            path.unlink()
+            path.write_bytes(b"x" * 1024**2)
+            path.chmod(0o600)
+            with patch("measured_jobs.measured_runner", return_value="medium-run"):
+                event["cwd"] = tmp
+                self.assertEqual(guard.decision(event, record=True), guard.decision(event))
+            row = json.loads(path.read_bytes())
+            self.assertEqual((row["required"], row["measured"]), (3, True))
+            path.chmod(0o644)
+            self.assertEqual(guard.decision(event, record=True), guard.decision(event))
+            self.assertEqual(json.loads(path.read_bytes()), row)
+
     def test_block(self) -> None:
         for command in DENY:
             with self.subTest(command=command):

@@ -1,10 +1,12 @@
 """Shared Codex and Claude Code PreToolUse guard. Never execute the input."""
 import ast
+import fcntl
 import json
 import os
 import re
 import stat
 import sys
+import time
 import warnings
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -404,10 +406,166 @@ def call_name(node: ast.Call) -> str:
     return ""
 
 
+def binary_unit_divisors(tree: ast.Module) -> set[ast.expr]:
+    """Recognize MiB and GiB divisors in short arithmetic summaries."""
+    calls = {"print", "round", "len", "sum", "set", "min", "max", "datetime", "total_seconds"}
+    divisors: set[ast.expr] = set()
+    named: dict[str, ast.expr] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module == "datetime" and not stmt.level:
+            calls.update(alias.asname or alias.name for alias in stmt.names if alias.name == "datetime")
+        elif isinstance(stmt, ast.Import) and all(alias.name == "datetime" for alias in stmt.names):
+            continue
+        elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            target = stmt.targets[0]
+            if isinstance(target, ast.Name):
+                named[target.id] = stmt.value
+            elif not isinstance(target, ast.Tuple) or not all(isinstance(t, ast.Name) for t in target.elts):
+                return set()
+        elif not isinstance(stmt, ast.Expr):
+            return set()
+    uses: dict[str, list[ast.Name]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.NamedExpr, ast.comprehension, ast.Lambda, ast.Subscript, ast.JoinedStr)):
+            return set()
+        if isinstance(node, ast.Call) and call_name(node) not in calls:
+            return set()
+        # Repetition and arbitrary format widths can allocate large strings.
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult)
+                and not all(isinstance(x, ast.Constant) and type(x.value) in (int, float)
+                            for x in (node.left, node.right))):
+            return set()
+        if (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod)
+                and (not isinstance(node.left, ast.Constant) or not isinstance(node.left.value, str)
+                     or re.search(r"\d{4}|\*", node.left.value))):
+            return set()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            divisors.add(node.right)
+        if isinstance(node, ast.Name) and node.id in named:
+            uses.setdefault(node.id, []).append(node)
+    for name, refs in uses.items():
+        loads = [ref for ref in refs if isinstance(ref.ctx, ast.Load)]
+        if loads and len(loads) + 1 == len(refs) and all(ref in divisors for ref in loads):
+            divisors.add(named[name])
+    return {n for n in divisors if isinstance(n, ast.BinOp) and isinstance(n.op, ast.Pow)
+            and isinstance(n.left, ast.Constant) and type(n.left.value) is int and n.left.value == 2
+            and isinstance(n.right, ast.Constant) and type(n.right.value) is int and n.right.value in (20, 30)}
+
+
+def bounded_math_loop(tree: ast.Module) -> bool:
+    """Recognize short numeric loops without evaluating any expression."""
+    if not tree.body or not isinstance(tree.body[0], ast.Import):
+        return False
+    imports = tree.body[0].names
+    if len(imports) != 1 or imports[0].name != "math":
+        return False
+    module = imports[0].asname or "math"
+    widths: dict[str, int] = {}
+    iterations = 1
+
+    def scalar(node: ast.expr) -> int:
+        # Bound integer growth in bits. True division and math calls return floats.
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            return node.value.bit_length() if type(node.value) is int else 64
+        if isinstance(node, ast.Name):
+            return widths[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            return scalar(node.operand)
+        if isinstance(node, (ast.Call, ast.Attribute)):
+            attr = node.func if isinstance(node, ast.Call) else node
+            if not (isinstance(attr, ast.Attribute) and isinstance(attr.value, ast.Name)
+                    and attr.value.id == module):
+                raise ValueError
+            if isinstance(node, ast.Attribute) and attr.attr == "pi":
+                return 64
+            if (isinstance(node, ast.Call) and len(node.args) == 1 and not node.keywords
+                    and attr.attr in {"sin", "cos", "tan", "sqrt", "degrees", "log10"}):
+                scalar(node.args[0])
+                return 64
+        if isinstance(node, ast.BinOp):
+            left, right = node.left, node.right
+            a, b = scalar(left), scalar(right)
+            if isinstance(node.op, (ast.Add, ast.Sub)):
+                return max(a, b) + 1
+            if isinstance(node.op, ast.Mult):
+                return a + b
+            if isinstance(node.op, ast.Div):
+                return 64
+            if isinstance(node.op, ast.Pow):
+                if (isinstance(left, ast.Constant) and left.value == 10
+                        and isinstance(right, ast.BinOp) and isinstance(right.op, ast.Div)):
+                    return 64
+                if isinstance(right, ast.Constant) and (
+                    (right.value == 0.5 and isinstance(left, ast.Constant) and left.value == 2)
+                    or (right.value == 2 and isinstance(left, ast.Call))
+                ):
+                    return 64
+        raise ValueError
+
+    def bind(target: ast.expr, width: int) -> None:
+        # Single assignment prevents an integer from growing across iterations.
+        if (not isinstance(target, ast.Name) or target.id in widths
+                or target.id in {module, "print"} or width > 4096):
+            raise ValueError
+        widths[target.id] = width
+
+    def loop(target: ast.expr, seq: ast.expr) -> None:
+        nonlocal iterations
+        if not isinstance(seq, (ast.List, ast.Tuple)) or not seq.elts:
+            raise ValueError
+        iterations *= len(seq.elts)
+        if iterations > 64:
+            raise ValueError
+        if isinstance(target, ast.Tuple):
+            rows = [row.elts for row in seq.elts if isinstance(row, ast.Tuple)
+                    and len(row.elts) == len(target.elts)]
+            if len(rows) != len(seq.elts):
+                raise ValueError
+            bounds = [max(map(scalar, column)) for column in zip(*rows)]
+            for name, bound in zip(target.elts, bounds):
+                bind(name, bound)
+        else:
+            bind(target, max(map(scalar, seq.elts)))
+
+    def statements(body: list[ast.stmt]) -> None:
+        for stmt in body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                bind(stmt.targets[0], scalar(stmt.value))
+            elif isinstance(stmt, ast.For) and not stmt.orelse:
+                loop(stmt.target, stmt.iter)
+                statements(stmt.body)
+            elif (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)
+                  and isinstance(stmt.value.func, ast.Name) and stmt.value.func.id == "print"
+                  and not stmt.value.keywords):
+                for arg in stmt.value.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        continue
+                    if isinstance(arg, ast.ListComp):
+                        outer = widths.copy()
+                        for gen in arg.generators:
+                            if gen.ifs or gen.is_async:
+                                raise ValueError
+                            loop(gen.target, gen.iter)
+                        scalar(arg.elt)
+                        widths.clear()
+                        widths.update(outer)
+                    else:
+                        scalar(arg)
+            else:
+                raise ValueError
+    try:
+        statements(tree.body[1:])
+        return iterations > 1 and module != "print"
+    except (KeyError, ValueError):
+        return False
+
+
 def limited_inline(tree: ast.Module, length: int) -> Scope:
     """Choose a minimum scope. Larger jobs may always request more memory."""
     scope = Scope.MICRO if length <= 4096 else Scope.LIGHT
     inputs = 0
+    divisors = None
+    math_loop = False
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             if isinstance(node, ast.ImportFrom) and node.module == "sys" and any(
@@ -423,8 +581,15 @@ def limited_inline(tree: ast.Module, length: int) -> Scope:
                     scope = Scope.MEDIUM
         if isinstance(node, ast.Attribute) and node.attr in {"stdin", "__stdin__"}:
             return Scope.HEAVY
-        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Pow, ast.LShift)):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.LShift):
             return Scope.HEAVY
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            if divisors is None:
+                divisors = binary_unit_divisors(tree) if length <= 4096 else set()
+            if node not in divisors and not math_loop:
+                math_loop = length <= 1024 and bounded_math_loop(tree)
+                if not math_loop:
+                    return Scope.HEAVY
         if isinstance(node, (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp,
                              ast.DictComp, ast.GeneratorExp)):
             scope = max(scope, Scope.LIGHT)
@@ -578,7 +743,7 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
             if (available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and args
                     and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0]))):
                 files = args[1:]
-                while files and files[0] in {"-B", "-I", "-u", "-s", "-S", "-Bu"}:
+                while files and files[0] in {"-B", "-I", "-u", "-s", "-S", "-Bu", "-IB", "-BI"}:
                     files = files[1:]
                 if files and not files[0].startswith("-") and files[0].endswith(".py"):
                     return Scope.DIRECT
@@ -661,7 +826,7 @@ SIMPLE_JOB = re.compile(
 AUTO = '"$HOME/.local/bin/auto-run"'
 
 
-def classify(source: str, depth: int, cwd: str | None) -> tuple[Scope, str | None]:
+def classify(source: str, depth: int, cwd: str | None, *, evidence: dict | None = None) -> tuple[Scope, str | None]:
     """A rewrite is possible only for a single literal, unwrapped job."""
     if depth == 0 and cwd and len(source) <= 4096 and (match := SIMPLE_JOB.fullmatch(source)):
         wrapper = os.path.basename((match["wrapper"] or "").strip('"'))
@@ -672,6 +837,8 @@ def classify(source: str, depth: int, cwd: str | None) -> tuple[Scope, str | Non
 
             runner = measured_runner(args, match["dir"] or cwd)
             if runner:
+                if evidence is not None:
+                    evidence["measured"] = True
                 scope = WRAPPERS[runner]
                 if wrapper:
                     return (Scope.DIRECT if WRAPPERS[wrapper] >= scope else scope), None
@@ -687,7 +854,37 @@ def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
     return required_scope(source, depth, cwd) != Scope.DIRECT
 
 
-def decision(event: dict) -> dict | None:
+def record_block(source: str, scope: Scope, measured: bool) -> None:
+    """Record numeric scope evidence only. A missed sample never changes the decision."""
+    from run_profiles import runtime_dir
+
+    try:
+        directory = runtime_dir()
+        directory.mkdir(mode=0o700, exist_ok=True)
+        parent = directory.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.getuid() or parent.st_mode & 0o077:
+            return
+        parts = commands(source)
+        outer = -1
+        if len(parts) == 1:
+            outer = int(WRAPPERS.get(os.path.basename(parts[0].args[0]), Scope.DIRECT))
+        row = {"time": int(time.time()), "policy": 4, "required": int(scope), "outer": outer, "measured": measured}
+        data = (json.dumps(row) + "\n").encode()
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(directory / "guard-blocks.jsonl", flags, 0o600), "ab", buffering=0) as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            meta = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid()
+                    or meta.st_nlink != 1 or meta.st_mode & 0o077):
+                return
+            if meta.st_size + len(data) > 1024**2:
+                stream.truncate(0)
+            stream.write(data)
+    except (OSError, ValueError):
+        pass
+
+
+def decision(event: dict, *, record: bool = False) -> dict | None:
     if event.get("tool_name") != "Bash" or event.get("hook_event_name") != "PreToolUse":
         return None
     tool = event.get("tool_input", {})
@@ -697,7 +894,8 @@ def decision(event: dict) -> dict | None:
         cwd = None
     if not isinstance(source, str):
         return None
-    scope, rewritten = classify(source, 0, cwd)
+    evidence = {"measured": False}
+    scope, rewritten = classify(source, 0, cwd, evidence=evidence)
     if rewritten:
         # Codex requires "allow" for a rewrite. Claude interprets "allow" as
         # approval, so never send it to Claude or an unidentified client.
@@ -712,6 +910,8 @@ def decision(event: dict) -> dict | None:
             return {"hookSpecificOutput": updated}
         # Auto mode can discard a rewrite. Require a wrapped retry there.
     if scope != Scope.DIRECT:
+        if record:
+            record_block(source, scope, evidence["measured"])
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
@@ -722,6 +922,7 @@ def decision(event: dict) -> dict | None:
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    result = decision(json.load(sys.stdin))
+    event = json.load(sys.stdin)
+    result = decision(event, record=bool(event.get("session_id") and event.get("tool_use_id")))
     if result is not None:
         print(json.dumps(result))

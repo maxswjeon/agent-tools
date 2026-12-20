@@ -368,6 +368,15 @@ Keep headroom for child processes and file cache. Use the largest profile
 when uncertain. Use `auto-run` for standalone builds and suites. It defaults
 to `2xlarge-run` outside the registered projects and job families.
 The hook checks smaller wrappers for recognizable larger tasks.
+For inline arithmetic up to 4,096 characters, the hook recognizes
+`2**20` and `2**30` as MiB and GiB conversion factors when used only
+as divisors. The calculation still requires its normal memory profile.
+Using the same power for an allocation keeps the 24 GiB requirement.
+Short scalar loops using only Python's `math` module can use `small-run`
+for squares of supported math results, `2**0.5` and base-ten powers with
+a true division as the exponent. This check accepts at most 1,024 source
+characters and a product of at most 64 literal sequence lengths. Dynamic
+inputs, general integer powers and sequence repetition keep the larger tier.
 The model chooses the wrapper up front. The hook can request a corrected
 command if it misses one.
 
@@ -432,6 +441,20 @@ sessions, and available copies under `/mnt/audit/claude`. Native tool IDs
 deduplicate mirrors, with T3 taking precedence. Records without matching
 IDs can appear separately. Provider hook blocks and launcher decisions
 measure different stages. Keep them separate from command failures.
+For denials with session and tool metadata, the hook also writes a private
+1 MiB runtime log, `guard-blocks.jsonl`. Its fields are the time, policy
+version, required tier, literal leading wrapper tier and whether the
+registered job lookup matched. No command text, paths or identifiers are
+recorded. Versions 1 through 4 use the six tiers in ascending order from 1 to 6.
+Version 2 recognizes the binary unit divisors described above.
+Version 3 also treats `-IB` and `-BI` like `-I -B` when a medium, large or
+xlarge wrapper directly launches a reviewed Python script.
+Version 4 recognizes the bounded scalar math loops described above.
+Zero means no recognized leading wrapper. Mixed commands use -1.
+The audit groups these as `guard_diagnostics`. They may overlap with
+both shell and provider records. A missing log or a period with no
+diagnostic rows has unknown coverage. A registry match alone says
+nothing about measured peak usage or the outcome of a subsequent retry.
 The one-second threshold includes inspection time. Use `exact_n` for the
 coverage of retry and sleep metrics. Check the runtime log's first
 timestamp, source coverage and error counters before comparing windows.

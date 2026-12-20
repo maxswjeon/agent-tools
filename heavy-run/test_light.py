@@ -13,6 +13,74 @@ def inline(source: str) -> str:
 
 
 class RoutingTest(unittest.TestCase):
+    def test_small_scalar_math_loops_still_need_a_wrapper(self) -> None:
+        for source in (
+            ("import math\nfor a,b in [(-1.5,-4.0),(-3.0,-2.5)]:\n"
+             "    y = 10**(a/10) + 10**(b/10)\n    print('level', math.log10(y))"),
+            ("import math as m\nfor f in [1/3, 0.25, 0.1]:\n"
+             "    x = m.pi / (1 + f)\n    y = 3 / m.tan(x)\n"
+             "    print([z for r in (y, y / 2**0.5) for z in (r, r*m.tan(x)**2)], m.cos(x)**2)"),
+        ):
+            with self.subTest(source=source):
+                command = inline(source)
+                self.assertEqual(self.route(command), "small-run")
+                self.assertEqual(self.route("micro-run " + command), "small-run")
+                self.assertEqual(self.route("small-run " + command), "direct")
+                self.assertEqual(self.route("small-run " + command + " && python train.py"), "2xlarge-run")
+
+    def test_scalar_powers_do_not_exempt_dynamic_or_large_work(self) -> None:
+        for expr in (
+            "10**100000000", "10**x", "10**(input()/10)", "2**(x/10)",
+            "value**2", "make_value()**2", "math.cos(x)**x", "math.cos(x)**100000000",
+            "other.cos(x)**2", "math.factorial(12345)**2", "10**(x/10), 'x' * 999999",
+            "math.tan(x)**2, [x]*999999", "2**0.5, x << 40", "2**0.5, open('data').read()",
+            "2**0.5, 1000000 * x", "2**0.5, math.cos(x, bad=1)",
+            "2**0.5, [a for a in range(1000000)]", "2**0.5, __import__('os')",
+        ):
+            with self.subTest(expr=expr):
+                self.assertEqual(self.route("small-run " + inline(
+                    f"import math\nfor x in [1,2]: print({expr})")), "2xlarge-run")
+        for source in (
+            "for x in values: print(10**(x/10))",
+            "for x in [1,2]:\n    x=x*x\n    print(10**(x/10))",
+            "for x in [1,2]: print([v for v in [2**0.5]*999999])",
+            "for x in [1,2]: print([2**0.5 for y in [1,2,3,4,5,6,7,8,9] for z in [1,2,3,4]])",
+            "for x in [1,2]: print(2**0.5, (lambda: 0)())",
+            "math=other\nfor x in [1,2]: print(math.cos(x)**2)",
+            "class X:\n    def __pow__(self,n): return n\nfor x in [X()]: print(x**2)",
+            "for x in [1,2]: print(2**0.5, '%1000000000d' % x)",
+            "for x in [1,2]: print(2**0.5, x)\nimport numpy",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.route("small-run " + inline("import math\n" + source)), "2xlarge-run")
+
+    def test_binary_unit_divisors_keep_the_arithmetic_tier(self) -> None:
+        simple = inline("from datetime import datetime; print(3145728 / 2**20, 2048 / 2**30)")
+        summary = ("python - <<'PY'\nunit = 2**30\nxs = [1, 2, 3]\nx, y = 2, 3\n"
+                   "print('%.2f' % (sum(xs) / unit), 2 * 3 / unit, 1 / 2**20)\nPY")
+        for command, expected in [(simple, "micro-run"), (summary, "small-run")]:
+            with self.subTest(command=command):
+                self.assertEqual(self.route(command), expected)
+                self.assertEqual(self.route(expected + " " + command), "direct")
+                self.assertEqual(self.route("echo ready && " + command), expected)
+                self.assertEqual(self.route("python train.py && " + command), "2xlarge-run")
+
+    def test_unit_division_does_not_exempt_allocations_or_dynamic_input(self) -> None:
+        for source in (
+            "print('x' * 2**30)", "print(2**30 / 4)", "print(1 / 2**30000000)",
+            "print(1 / 2**exponent)", "print(1 / (1 << 30))", "print(1 / 2**20, 'x' * 10**11)",
+            "scale = 2**30; print(1 / scale); print('x' * scale)",
+            "scale = 2**30; print(1 / scale); print(globals()['scale'])",
+            "scale = 2**30; print(1 / scale); scale = 1", "scale = 2**30; print(scale)",
+            "print(1 / (scale := 2**30))", "print(1 / 2**10)", "print(1 / 2**30, 'x' * (99999 * 99999))",
+            "print('%1000000000d' % 1, 1 / 2**30)", "print(1 / 2**20, [1] * 999999)",
+            "import sys; print(len(sys.stdin.read()) / 2**20)", "print(eval('1') / 2**20)",
+            "import numpy as np; print(np.zeros(1).size / 2**20)",
+            "print(len(open('unknown').read()) / 2**30)", "print(bytearray(10**9), 1 / 2**30)",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.route(inline(source)), "2xlarge-run")
+
     def route(self, command: str, cwd: str | None = None) -> str:
         event = {"hook_event_name": "PreToolUse", "tool_name": "Bash",
                  "tool_input": {"command": command}, "cwd": cwd}
@@ -106,6 +174,19 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(self.route("xlarge-run python3 -I scan.py"), "direct")
         self.assertEqual(self.route("medium-run python3 -I scan.py && python train.py"), "2xlarge-run")
         self.assertEqual(self.route("large-run python -c 'import torch'"), "2xlarge-run")
+
+    def test_reviewed_script_isolation_and_bytecode_flags(self) -> None:
+        for flags in ("-I -B", "-B -I", "-IB", "-BI"):
+            script = f"/usr/bin/python3 {flags} scan.py"
+            with self.subTest(flags=flags):
+                for runner in ("medium-run", "large-run", "xlarge-run"):
+                    self.assertEqual(self.route(f"{runner} {script}"), "direct")
+                for prefix in ("", "micro-run ", "small-run "):
+                    self.assertEqual(self.route(prefix + script), "2xlarge-run")
+                self.assertEqual(self.route("medium-run bash -c " + shlex.quote(script)), "2xlarge-run")
+                self.assertEqual(self.route(f"medium-run {script} && python train.py"), "2xlarge-run")
+        for args in ("-IBc 'import torch' scan.py", "-IB -m trainer scan.py", "-BI -", "-IB scan.txt"):
+            self.assertEqual(self.route(f"medium-run python3 {args}"), "2xlarge-run")
 
     def test_legacy_aliases_and_canonical_names(self) -> None:
         self.assertEqual(

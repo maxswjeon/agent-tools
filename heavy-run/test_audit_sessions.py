@@ -10,6 +10,33 @@ import audit_sessions as audit
 
 
 class AuditTest(unittest.TestCase):
+    def test_guard_diagnostics_are_separate_and_reject_untrusted_labels(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("audit_sessions.runtime_dir", return_value=Path(tmp)):
+            query = audit.Audit([10, 20, 30])
+            query.guard_blocks()
+            self.assertEqual(query.coverage["missing_guard_log"], 1)
+            self.assertNotIn("guard_diagnostics", query.windows[0].report())
+            record = {"time": 20, "policy": 1, "required": 6, "outer": 2, "measured": False}
+            samples = [record, dict(record, time=19, outer=-1), dict(record, measured=True, outer=0),
+                       dict(record, policy=2, outer=-1, required=1),
+                       dict(record, policy=3, outer=3),
+                       dict(record, policy=4, outer=1, required=2),
+                       dict(record, time=30), dict(record, required="private"), dict(record, policy=99)]
+            path = Path(tmp) / "guard-blocks.jsonl"
+            path.write_text("".join(json.dumps(r) + "\n" for r in samples))
+            path.chmod(0o600)
+            query.guard_blocks()
+            self.assertEqual(query.coverage["invalid_guard_block"], 2)
+            first, second = (w.report() for w in query.windows)
+            self.assertEqual(first["guard_diagnostics"], {"v1 mixed -> 2xlarge": 1})
+            self.assertEqual(second["guard_diagnostics"], {"v1 small -> 2xlarge": 1,
+                                                            "v1 none -> 2xlarge measured": 1,
+                                                            "v2 mixed -> micro": 1,
+                                                            "v3 medium -> 2xlarge": 1,
+                                                            "v4 micro -> small": 1})
+            self.assertFalse(second["provider_hook_blocks"])
+            self.assertEqual(second["admissions"]["n"], 0)
+
     def test_guarded_memory_admissions_have_explicit_coverage(self) -> None:
         event = {"profile": "heavy-job", "wait_ms": 8, "admitted": True, "memory": {}, "start_bytes": 16 * 1024**3}
         report = audit.waits([event, dict(event, prior_block="host or ancestor headroom"),

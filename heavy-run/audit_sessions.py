@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 from collections import Counter
 from collections.abc import Iterator
@@ -147,6 +148,7 @@ class Window:
     def __init__(self) -> None:
         self.sources: dict[str, Counter] = {k: Counter() for k in ("t3", "claude", "codex", "union")}
         self.hooks: Counter = Counter()
+        self.guard: Counter = Counter()
         self.admissions: list[dict] = []
 
     def report(self) -> dict:
@@ -156,6 +158,7 @@ class Window:
                            "denied": sum(values[c] for c in ("slots", "budget", "legacy", "psi", "headroom",
                                                              "threshold", "lock", "spacing", "sample")), "breakdown": values}
         return {"commands": counts, "provider_hook_blocks": self.hooks,
+                **({"guard_diagnostics": self.guard} if self.guard else {}),
                 "admissions": waits(self.admissions),
                 "by_profile": {name: waits([e for e in self.admissions if e["profile"] == base])
                                for base, name in NAMES.items() if any(e["profile"] == base for e in self.admissions)}}
@@ -288,6 +291,37 @@ class Audit:
                 except (KeyError, AttributeError, ValueError, IndexError, TypeError):
                     self.coverage["invalid_hook"] += 1
 
+    def guard_blocks(self) -> None:
+        """A separate view of denials, potentially mirrored in both other sources."""
+        path = runtime_dir() / "guard-blocks.jsonl"
+        try:
+            meta = path.lstat()
+        except FileNotFoundError:
+            self.coverage["missing_guard_log"] += 1
+            return
+        if (not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_nlink != 1
+                or meta.st_mode & 0o077 or meta.st_size > 1024**2):
+            self.coverage["invalid_guard_log"] += 1
+            return
+        names = ("none", "micro", "small", "medium", "large", "xlarge", "2xlarge")
+        for line in rows(path, self.coverage):
+            try:
+                event = json.loads(line)
+                ts, policy, outer, required = (event[k] for k in ("time", "policy", "outer", "required"))
+                if (not all(type(v) is int for v in (ts, policy, outer, required))
+                        or policy not in (1, 2, 3, 4) or not -1 <= outer < len(names) or not 1 <= required < len(names)
+                        or type(event["measured"]) is not bool):
+                    raise ValueError
+                self.coverage.setdefault("guard_first_epoch", ts)
+                self.coverage["guard_last_epoch"] = ts
+                window = self.window(ts)
+                if window:
+                    prefix = "mixed" if outer == -1 else names[outer]
+                    suffix = " measured" if event["measured"] else ""
+                    window.guard[f"v{policy} {prefix} -> {names[required]}{suffix}"] += 1
+            except (ValueError, KeyError, TypeError):
+                self.coverage["invalid_guard_block"] += 1
+
     def launcher(self) -> None:
         for line in rows(runtime_dir() / "admissions.jsonl", self.coverage):
             try:
@@ -372,7 +406,7 @@ def main() -> None:
     if times != sorted(set(times)):
         parser.error("boundaries must be in strictly increasing order")
     audit = Audit(times)
-    for source in (audit.launcher, audit.t3, audit.transcripts, audit.hooks):
+    for source in (audit.launcher, audit.guard_blocks, audit.t3, audit.transcripts, audit.hooks):
         try:
             source()
         except (OSError, sqlite3.Error):
