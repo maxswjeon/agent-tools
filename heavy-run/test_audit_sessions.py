@@ -77,6 +77,16 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(data["moderate_psi"], {"n": 3, "denied": 1, "starts_at_20g": 1,
                                                "admitted_over_prior_gate": {"threshold": 1, "headroom": 1}})
 
+    def test_cache_grants_count_only_new_samples_and_preserve_pressure_history(self) -> None:
+        event = {"profile": "heavy-job", "wait_ms": 8, "admitted": True, "start_bytes": 16 * 1024**3,
+                 "memory": {"psi": 0.0}, "policy": "cache-aware-v2", "over_raw_max": True, "used_pool_cache": True}
+        data = audit.waits([event, dict(event, admitted=False, reason="host or ancestor headroom"),
+                            dict(event, policy="psi-tiers-v1", memory={"psi": 1.6}),
+                            dict(event, over_raw_max=False, used_pool_cache=False, memory={"psi": 2.0})])["memory"]
+        self.assertEqual(data["cache_aware"], {"n": 3, "denied": 1, "admitted_over_raw_max": 1,
+                                               "admitted_using_pool_cache": 1})
+        self.assertEqual(data["moderate_psi"]["n"], 2)
+
     def test_do_not_label_ordinary_failures_or_printed_logs_as_capacity(self) -> None:
         text = "medium-run: 34 GiB admission threshold (wait=10s)"
         self.assertEqual(audit.classify(True, True, text, 75), "threshold")

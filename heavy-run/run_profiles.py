@@ -149,6 +149,7 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
             limits = view.limits
             for key, value in (("host_after_reserve", limits.host), ("ancestor_high_raw", limits.high),
                                ("ancestor_max_raw", limits.hard), ("high_credit", limits.credit),
+                               ("max_credit", limits.hard_credit), ("pool_credit", view.pool_credit),
                                ("start_charge", view.start_charge(profile.mib * admission.MIB))):
                 info += f" {key}={value // admission.MIB} MiB" if value is not None else f" {key}=unlimited"
             if status:
@@ -208,9 +209,11 @@ def record(profile: Profile, unit: str | None, detail: str, elapsed: float,
         request = profile.mib * admission.MIB
         event.update(policy=admission.POLICY, memory=asdict(view), start_bytes=view.start_charge(request))
         if unit:
-            high = view.limits.high
-            raw = view.room if high is None else max(0, min(view.room, high - view.unseen))
-            event["prior_block"] = replace(view, limits=None, room=raw).reason(request)
+            raw = replace(view.limits, credit=0, hard_credit=0)
+            event["over_raw_max"] = raw.hard is not None and view.pending + view.unseen + request > raw.hard
+            event["used_pool_cache"] = bool(view.pool_credit and replace(view, pool_credit=0).reason(request))
+            event["prior_block"] = replace(view, limits=None, pool_credit=0,
+                                           room=max(0, raw.room - view.unseen)).reason(request)
     path = runtime_dir() / "admissions.jsonl"
     try:
         with path.open("a") as stream:

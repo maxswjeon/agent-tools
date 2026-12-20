@@ -153,6 +153,17 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(process.stderr, "")
         return process.stdout
 
+    def test_review_bounded_script_before_requesting_an_exception(self) -> None:
+        command = "python3 -B compare.py --write"
+        result = json.loads(self.run_hook(command))["hookSpecificOutput"]
+        self.assertEqual(result["permissionDecision"], "deny")
+        self.assertIn("without asking", result["permissionDecisionReason"])
+        self.assertIn("2xlarge-run", result["permissionDecisionReason"])
+        for runner in ("medium-run", "large-run", "xlarge-run"):
+            self.assertEqual(self.run_hook(runner + " " + command), "")
+        for other in ("python -m pytest", "python -c 'import pandas'", command + " | python train.py"):
+            self.assertNotIn("without asking", self.run_hook(other))
+
     def test_contract(self) -> None:
         payload = self.run_hook("uv run python batch.py --key secret-value")
         result = json.loads(payload)["hookSpecificOutput"]

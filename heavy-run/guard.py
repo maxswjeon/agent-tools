@@ -694,6 +694,15 @@ def skip_options(args: list[str], with_value: set[str]) -> list[str]:
     return args
 
 
+def python_file(args: list[str]) -> bool:
+    if not args or not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0])):
+        return False
+    for arg in args[1:]:
+        if arg not in {"-B", "-I", "-u", "-s", "-S", "-Bu", "-IB", "-BI"}:
+            return not arg.startswith("-") and arg.endswith(".py")
+    return False
+
+
 def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope:
     args = command.args
     while args:
@@ -740,13 +749,8 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
             # An explicit 4, 8 or 16 GiB choice is suitable for a reviewed
             # Python file of known size. Unknown files still default to 24 GiB
             # when they are not wrapped.
-            if (available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and args
-                    and re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)?t?)?", os.path.basename(args[0]))):
-                files = args[1:]
-                while files and files[0] in {"-B", "-I", "-u", "-s", "-S", "-Bu", "-IB", "-BI"}:
-                    files = files[1:]
-                if files and not files[0].startswith("-") and files[0].endswith(".py"):
-                    return Scope.DIRECT
+            if available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and python_file(args):
+                return Scope.DIRECT
             if depth >= 8:
                 return Scope.HEAVY
             inner = Command(args, command.stdin, command.literal_stdin)
@@ -912,10 +916,17 @@ def decision(event: dict, *, record: bool = False) -> dict | None:
     if scope != Scope.DIRECT:
         if record:
             record_block(source, scope, evidence["measured"])
+        message = retry(scope)
+        if (scope == Scope.XXLARGE and not evidence["measured"] and len(source) <= 4096
+                and (match := SIMPLE_JOB.fullmatch(source))
+                and python_file([arg.strip("'\"") for arg in match["job"].split()])):
+            message += (" For a standalone Python file, review the code, inputs and peak working set first. "
+                        "If bounded under the workspace rules, choose 4, 8 or 16 GiB without asking for a "
+                        "memory exception. Keep 24 GiB for unknown or large work. Never downsize to skip a wait.")
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": retry(scope),
+            "permissionDecisionReason": message,
         }}
     return None
 

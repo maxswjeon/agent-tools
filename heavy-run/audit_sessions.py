@@ -364,8 +364,9 @@ def waits(events: list[dict]) -> dict:
     snapshots = [e for e in events if isinstance(e.get("memory"), dict)]
     if snapshots:
         grants = [e for e in snapshots if e["admitted"]]
-        moderate = [e for e in snapshots if e.get("policy") == admission.POLICY
-                    and isinstance(psi := e["memory"].get("psi"), (int, float))
+        tiered = [e for e in snapshots if e.get("policy") in ("psi-tiers-v1", admission.POLICY)]
+        moderate = [e for e in tiered
+                    if isinstance(psi := e["memory"].get("psi"), (int, float))
                     and admission.CALM_PSI <= psi < admission.MODERATE_PSI]
         result["memory"] = {
             "n": len(snapshots),
@@ -374,7 +375,7 @@ def waits(events: list[dict]) -> dict:
                                   for e in grants),
             "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in grants if e.get("prior_block")),
         }
-        if any(e.get("policy") == admission.POLICY for e in snapshots):
+        if tiered:
             result["memory"]["moderate_psi"] = {
                 "n": len(moderate),
                 "denied": sum(not e["admitted"] for e in moderate),
@@ -382,6 +383,13 @@ def waits(events: list[dict]) -> dict:
                                      and e.get("start_bytes") == admission.MODERATE_START for e in moderate),
                 "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in moderate
                                                      if e["admitted"] and e.get("prior_block")),
+            }
+        cached = [e for e in snapshots if e.get("policy") == admission.POLICY]
+        if cached:
+            result["memory"]["cache_aware"] = {
+                "n": len(cached), "denied": sum(not e["admitted"] for e in cached),
+                "admitted_over_raw_max": sum(e.get("over_raw_max") is True for e in cached if e["admitted"]),
+                "admitted_using_pool_cache": sum(e.get("used_pool_cache") is True for e in cached if e["admitted"]),
             }
     measured = [e for e in events if type(e.get("spacing_seconds")) is int
                 and type(e.get("spacing_sleep_ms")) is int]

@@ -19,35 +19,45 @@ own limit and zero swap. The pool measures all jobs and their children through
 **38 GiB** across sessions. Both a second 24 GiB job and four 4 GiB jobs
 are possible when their actual memory use leaves enough space.
 
-The launcher checks each new request at its full limit against both the
-38 GiB pool cap and host MemAvailable less a 4 GiB reserve. It checks
-the 34 GiB threshold and each ancestor's remaining capacity at the start
-charge. Once admitted, a job counts at its full limit for two seconds,
+The launcher checks the full request against the estimated working set
+under the 38 GiB pool cap and host `MemAvailable` less a 4 GiB reserve.
+It checks the 34 GiB threshold and each ancestor's remaining capacity at
+the start charge. Once admitted, a job counts at its full limit for two seconds,
 less any memory already charged to the pool. A lock without a visible
 scope remains reserved in full.
 
 The highest memory PSI `some avg10` across the host, pool and limited
 ancestors determines the start charge and cache allowance.
 
-| Memory PSI | Eligible 24 GiB start | Clean inactive file cache per ancestor |
+| Memory PSI | Eligible 24 GiB start | Clean inactive file cache |
 |---|---:|---:|
-| Below 1% | 16 GiB | 50% up to 8 GiB |
-| At least 1% and below 3% | 20 GiB | 25% up to 4 GiB |
+| Below 1% | 16 GiB | 50% for each eligible ancestor and the pool |
+| At least 1% and below 3% | 20 GiB | 25% up to 4 GiB for ancestor high and peak checks only |
 | At least 3% and below 5% | 24 GiB | None |
 | At least 5% | Pause all starts | None |
 
 * A pending start or external reservation keeps the full 24 GiB charge.
   Other profiles keep their full charge in every band. The kernel always
   enforces the original per-job limit.
-* Apply cache credit only when the ancestor is below `memory.high`.
-  Bound inactive file bytes by non-shared file bytes and current usage,
-  then exclude dirty and writeback pages. Count no slab. Missing or
-  invalid cache data gets no credit. Use the tightest adjusted high
-  margin across ancestors, never the sum of their caches.
-* The start charge must fit every raw `memory.max` margin. If an ancestor
-  has less than 24 GiB left, the reduced charge also requires its own
-  cache estimate to cover the gap to 24 GiB. This estimate does not
-  force reclaim or guarantee that the full peak will fit later.
+* The host already counts reclaimable pages in [MemAvailable](https://docs.kernel.org/filesystems/proc.html#meminfo).
+  Never add cache to that number. For each [cgroup](https://docs.kernel.org/admin-guide/cgroup-v2.html#memory)
+  bound `inactive_file` by `file - shmem` and current usage, then subtract
+  dirty and writeback bytes. Leave at least the larger of `memory.min` and
+  `memory.low` out of this estimate. Slab, missing or malformed data and
+  groups at or above their high limit receive no credit.
+* At low pressure the pool subtracts only its own credit from
+  `memory.current` for both thresholds. Pending starts, unseen locks and
+  external reservations disable this subtraction. With no busy slots
+  and `populated 0` in the pool's `cgroup.events`, reserve the smaller
+  of half the clean cache and 4 GiB, still respecting memory protection.
+  This allows reuse of cache left by a finished scan. Each ancestor uses
+  its own credit against high and, with at least 4 GiB of raw hard
+  margin, max. Take the smallest adjusted margin across all boundaries.
+  A parent's cache includes its children's cache. Never sum those credits.
+* A reduced start requires every ancestor's hard margin plus its own
+  eligible cache to cover the full 24 GiB peak. At 1% PSI or above the
+  start must also fit the raw hard margin. This estimate never forces
+  reclaim. Reclaim may stall and the full peak may still cause OOM.
 * Retry unavailable measurements on a verified pool within the normal
   wait budget.
 
@@ -364,6 +374,12 @@ input, dynamic execution, data libraries and model loading. Python script
 files default to `2xlarge-run`. For a reviewed Python file with a known
 working set, explicitly invoke `medium-run`, `large-run` or `xlarge-run`
 followed by `python script.py`. The hook cannot inspect its contents.
+Review new scripts before choosing the profile. Check input sizes after
+decompression, record counts, simultaneous copies, allocation bounds
+and child processes. Choose the profile yourself without asking for a
+memory exception when that review establishes the bound. A previous
+one-off exception is unnecessary for work covered by this rule. Do not
+lower a limit merely because a larger job would have to wait.
 Keep headroom for child processes and file cache. Use the largest profile
 when uncertain. Use `auto-run` for standalone builds and suites. It defaults
 to `2xlarge-run` outside the registered projects and job families.
@@ -409,11 +425,17 @@ rechecks that same snapshot at full charge without credit. The audit's
 `memory.n` counts measured requests, `reduced_starts` counts 24 GiB grants
 charged at 16 or 20 GiB, and `admitted_over_prior_gate` counts grants
 by the blocking reason at full charge without cache credit.
-`memory.moderate_psi` includes only `psi-tiers-v1` samples with PSI at
+`memory.moderate_psi` includes `psi-tiers-v1` and `cache-aware-v2` samples with PSI at
 least 1% and below 3%. It counts requests, denials, 20 GiB starts and
 grants that would have been blocked at that moment by the preceding policy.
 These are subsets of the totals. A later retry could also have succeeded
 under the old policy. Older entries may lack these measurements.
+For `cache-aware-v2`, `--status` separates the raw ancestor margins,
+`high_credit`, `max_credit` and `pool_credit` in MiB. The audit's
+`memory.cache_aware` counts grants where the full request exceeded a
+raw ancestor max margin and grants requiring the pool cache discount.
+These categories can overlap. The effective headroom is an estimate.
+Checking status neither submits nor queues a job.
 The log resets at 4 MiB and
 omits command arguments. An admission precedes command execution and
 does not imply a successful launch. The `--stats` report

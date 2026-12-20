@@ -19,7 +19,8 @@ HEAVY_START = 16 * GIB
 MODERATE_START = 20 * GIB
 CALM_PSI = 1.0
 MODERATE_PSI = 3.0
-POLICY = "psi-tiers-v1"
+POLICY = "cache-aware-v2"
+RESERVE = 4 * GIB
 CGROUP = Path("/sys/fs/cgroup")
 CONFIG = Path(__file__).with_name("pool-name")
 UNIT = """[Unit]
@@ -171,10 +172,10 @@ def legacy_memory(units: dict[str, int]) -> tuple[int, int]:
 def host_room() -> int:
     available = next(line for line in Path("/proc/meminfo").read_text().splitlines()
                      if line.startswith("MemAvailable:"))
-    return max(0, int(available.split()[1]) * 1024 - 4 * GIB)
+    return max(0, int(available.split()[1]) * 1024 - RESERVE)
 
 
-def cache_credit(path: Path, current: int, psi: float) -> int:
+def cache_credit(path: Path, current: int, psi: float, *, idle: bool = False) -> int:
     """Estimate a portion of clean, inactive disk cache. No slab or shmem."""
     if psi >= MODERATE_PSI:
         return 0
@@ -182,13 +183,28 @@ def cache_credit(path: Path, current: int, psi: float) -> int:
         stat = dict(line.split() for line in (path / "memory.stat").read_text().splitlines())
         inactive, file, shared, dirty, writeback = (
             int(stat[key]) for key in ("inactive_file", "file", "shmem", "file_dirty", "file_writeback"))
+        protected = max(number(path / "memory.min"), number(path / "memory.low"))
     except (OSError, ValueError, KeyError):
         return 0
     if min(inactive, file, shared, dirty, writeback) < 0:
         return 0
-    clean = min(inactive, file - shared, current) - dirty - writeback
-    credit = min(8 * GIB, max(0, clean) // 2)
-    return credit if psi < CALM_PSI else credit // 2
+    # shmem is on the anon LRU. Bound the file LRU by non-shared file
+    # bytes, then leave at least the group's protection out of the estimate.
+    clean = max(0, min(inactive, file - shared, current) - dirty - writeback)
+    credit = clean // 2 if psi < CALM_PSI else min(4 * GIB, clean // 4)
+    if idle and psi < CALM_PSI:
+        # Completed scans can leave many GiB of clean cache, with no live
+        # working set in the pool. Keep half or 4 GiB, whichever is smaller.
+        credit = max(credit, clean - RESERVE)
+    return min(credit, max(0, clean - protected))
+
+
+def unpopulated(pool: Path) -> bool:
+    try:
+        events = (pool / "cgroup.events").read_text().splitlines()
+    except (OSError, ValueError):
+        return False
+    return [line for line in events if line.startswith("populated")] == ["populated 0"]
 
 
 @dataclass(frozen=True)
@@ -199,11 +215,13 @@ class Headroom:
     hard: int | None = None
     credit: int = 0
     peak_safe: bool = True
+    hard_credit: int = 0
 
     @property
     def room(self) -> int:
         soft = self.host if self.high is None else self.high + self.credit
-        return max(0, min(self.host, soft, self.host if self.hard is None else self.hard))
+        hard = self.host if self.hard is None else self.hard + self.hard_credit
+        return max(0, min(self.host, soft, hard))
 
 
 def headroom(pool: Path) -> Headroom:
@@ -218,26 +236,30 @@ def headroom(pool: Path) -> Headroom:
         if high != "max" or hard != "max":
             psi = max(psi, pressure(parent / "memory.pressure"))
             ancestors.append((parent, high, hard, number(parent / "memory.current")))
-    soft_rooms, adjusted, hard_rooms = [], [], []
+    soft_rooms, adjusted, hard_rooms, adjusted_hard = [], [], [], []
     peak_safe = True
     for parent, high, hard, current in ancestors:
+        # At or above memory.high the kernel is already throttling this group.
         credit = 0
+        if (high == "max" and psi < CALM_PSI) or (high != "max" and current < int(high)):
+            credit = cache_credit(parent, current, psi)
         if high != "max":
             margin = int(high) - current
-            if margin > 0:
-                credit = cache_credit(parent, current, psi)
             soft_rooms.append(margin)
             adjusted.append(margin + credit)
         if hard != "max":
             free = int(hard) - current
             hard_rooms.append(free)
-            # A reduced start must fit without reclaim. Require evidence that
-            # a subsequent climb to 24 GiB could also fit on this ancestor.
+            # Only rely on reclaim at a hard boundary with low pressure and
+            # a real margin for bursts. Use the same cache once per boundary.
+            adjusted_hard.append(free + (credit if psi < CALM_PSI and free >= RESERVE else 0))
             if free < HEAVY and credit < HEAVY - free:
                 peak_safe = False
     # A parent includes its descendants' cache. Never sum their credits.
     gain = min(adjusted) - min(soft_rooms) if adjusted else 0
-    return Headroom(host, psi, min(soft_rooms, default=None), min(hard_rooms, default=None), gain, peak_safe)
+    hard_gain = min(adjusted_hard) - min(hard_rooms) if adjusted_hard else 0
+    return Headroom(host, psi, min(soft_rooms, default=None), min(hard_rooms, default=None),
+                    gain, peak_safe, hard_gain)
 
 
 @dataclass(frozen=True)
@@ -252,6 +274,7 @@ class Usage:
     bridge: bool = False
     limits: Headroom | None = None
     unseen: int = 0
+    pool_credit: int = 0
 
     def start_charge(self, request: int) -> int:
         if (request == HEAVY and not self.outside and not self.pending and self.psi < MODERATE_PSI
@@ -267,14 +290,15 @@ class Usage:
             return "host or ancestor headroom"
         # Old, unmovable jobs retain their full limits. Only a separate,
         # verified child limit can safely lend unused capacity within the rest.
-        total = self.current + self.pending + request
+        working = self.current - self.pool_credit
+        total = working + self.pending + request
         reserved = total + self.outside if self.bridge else self.nominal + request
         if self.outside and reserved > MAX:
             return "legacy reservations"
         other = self.outside if self.outside_current is None else self.outside_current
         if total + other > MAX and start < request:
             return "공용 한도 38 GiB 초과"
-        if self.current + self.pending + start + other > HIGH:
+        if working + self.pending + start + other > HIGH:
             return "34 GiB admission threshold"
         return ""
 
@@ -314,5 +338,9 @@ def sample(pool: Path, busy: set[str], caps: dict[str, int], directory: Path,
     # headroom at both the host and the ancestor before our request starts.
     reserved, observed = legacy_memory(legacy)
     nominal = sum(caps[u] for u in busy if u not in legacy) * MIB + reserved
+    pool_credit = 0
+    if limits.psi < CALM_PSI and current < HIGH and not (pending or legacy or unseen):
+        pool_credit = cache_credit(pool, current, limits.psi, idle=not busy and unpopulated(pool))
     return Usage(current, pending, reserved + unseen, nominal,
-                 max(0, limits.room - unseen), limits.psi, observed + unseen, bridge and bool(legacy), limits, unseen)
+                 max(0, limits.room - unseen), limits.psi, observed + unseen, bridge and bool(legacy),
+                 limits, unseen, pool_credit)
