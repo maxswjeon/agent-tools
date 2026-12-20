@@ -92,7 +92,8 @@ followed by `-2.scope`, `-3.scope` and so on up to its slot count.
 
 Use a host with cgroup v2 memory controls, a working systemd user manager,
 `systemd-run` with `--slice-inherit` and `--expand-environment=no`, `/usr/bin/flock`, and Python
-3.10 or later at `/usr/bin/python3`. Review the scripts first. From this directory run
+3.10 or later at `/usr/bin/python3`. Review the scripts first. Run the following
+commands from `hooks/heavy-run/` in the checkout.
 
 ```sh
 /usr/bin/python3 -I install.py --pool-parent app.slice
@@ -455,7 +456,7 @@ records and window boundaries can affect both counts.
 From the repository root, use timezone-aware ISO 8601 boundaries.
 
 ```sh
-"$HOME/.local/bin/medium-run" /usr/bin/python3 -I heavy-run/audit_sessions.py \
+"$HOME/.local/bin/medium-run" /usr/bin/python3 -I hooks/heavy-run/audit_sessions.py \
   --since 2026-12-18T15:00:00Z --split 2026-12-18T18:00:00Z --until 2026-12-18T21:00:00Z
 ```
 
@@ -487,9 +488,17 @@ remain local. The report prints aggregates and never executes logged commands.
 
 ## Test or remove
 
+Run the test suite from the repository root.
+
 ```sh
-/usr/bin/python3 -m unittest discover -v
-/usr/bin/python3 -I install.py --uninstall
+/usr/bin/python3 -m unittest discover -s hooks/heavy-run -v
+```
+
+To remove the hook, run this separate command from the repository root.
+Include the same extra `--claude-dir` options you used during installation.
+
+```sh
+/usr/bin/python3 -I hooks/heavy-run/install.py --uninstall
 ```
 
 Uninstall removes only the hook registrations. The wrappers, helpers and
