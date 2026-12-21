@@ -29,8 +29,8 @@ HOOK = re.compile(r"This job needs (?:a|the shared) (\d+ [MG]iB), zero-swap scop
 WRAPPER = re.compile(r"\b(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run\b")
 REJECTION = re.compile(
     r"(?:^|\s)(?:(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run: )?"
-    r"(슬롯 \d+개가 모두 사용 중|공용 한도 38 GiB 초과|host or ancestor headroom|"
-    r"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy|"
+    r"(슬롯 \d+개가 모두 사용 중|공용 한도 \d+ [MG]iB 초과|host or ancestor headroom|"
+    r"memory pressure|\d+ [MG]iB admission threshold|legacy reservations|admission lock busy|"
     rf"memory sample unavailable|{re.escape(SPACING_REASON)})"
 )
 LIMIT = 16 * 1024**2
@@ -108,9 +108,11 @@ def paths(since: float, coverage: Counter) -> Iterator[tuple[str, Path]]:
 
 
 def reason(detail: str) -> str:
+    if re.match(r"\d+ [MG]iB admission threshold", detail):
+        return "threshold"
     for prefix, category in (("슬롯", "slots"), ("공용 한도", "budget"), ("legacy", "legacy"),
                              ("memory pressure", "psi"), ("host or ancestor", "headroom"),
-                             ("34 GiB", "threshold"), ("admission lock", "lock"), ("memory sample", "sample"),
+                             ("admission lock", "lock"), ("memory sample", "sample"),
                              (SPACING_REASON, "spacing")):
         if detail.startswith(prefix):
             return category

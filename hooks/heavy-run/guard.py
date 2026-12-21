@@ -12,6 +12,12 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 
+if __name__ == "__main__":
+    # Isolated Python omits the script directory.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import sizing
+
 
 class Scope(IntEnum):
     DIRECT = 0
@@ -25,27 +31,25 @@ class Scope(IntEnum):
     HEAVY = XXLARGE
 
 
-LIMITS = {
-    Scope.MICRO: "256 MiB",
-    Scope.SMALL: "1 GiB",
-    Scope.MEDIUM: "4 GiB",
-    Scope.LARGE: "8 GiB",
-    Scope.XLARGE: "16 GiB",
-    Scope.XXLARGE: "24 GiB",
-}
-RUNNERS = {
-    Scope.MICRO: "micro-run",
-    Scope.SMALL: "small-run",
-    Scope.MEDIUM: "medium-run",
-    Scope.LARGE: "large-run",
-    Scope.XLARGE: "xlarge-run",
-    Scope.XXLARGE: "2xlarge-run",
-}
-WRAPPERS = {name: scope for scope, name in RUNNERS.items()}
-WRAPPERS.update({"light-run": Scope.SMALL, "heavy-run": Scope.XXLARGE})
+def tiers(plan: sizing.Plan) -> tuple[dict[Scope, str], dict[Scope, str], dict[str, Scope]]:
+    """Limits and runners of existing tiers. Every ladder, legacy and dropped name stays a wrapper."""
+    scopes = {name: Scope(index) for index, (name, *_) in enumerate(sizing.LADDER, 1)}
+    limits = {scopes[name]: sizing.human(mib) for name, (mib, _) in plan.profiles.items()}
+    runners = {scopes[name]: name for name in plan.profiles}
+    wrappers = {name: scopes[plan.aliases.get(name, name)] for name in (*scopes, *sizing.LEGACY)}
+    return limits, runners, wrappers
+
+
+try:
+    PLAN = sizing.load()
+except (OSError, ValueError):
+    # A damaged host file must never break every shell command.
+    PLAN = sizing.derive(sizing.REFERENCE)
+LIMITS, RUNNERS, WRAPPERS = tiers(PLAN)
 
 
 def retry(scope: Scope) -> str:
+    scope = min(s for s in RUNNERS if s >= scope)
     runner = RUNNERS[scope]
     return (
         f'This job needs a {LIMITS[scope]}, zero-swap scope. Use '
@@ -933,9 +937,9 @@ def blocked(source: str, depth: int = 0, cwd: str | None = None) -> bool:
 
 def record_block(source: str, scope: Scope, measured: bool) -> None:
     """Record numeric scope evidence only. A missed sample never changes the decision."""
-    from run_profiles import runtime_dir
-
     try:
+        from run_profiles import runtime_dir
+
         directory = runtime_dir()
         directory.mkdir(mode=0o700, exist_ok=True)
         parent = directory.lstat()
@@ -996,9 +1000,13 @@ def decision(event: dict, *, record: bool = False) -> dict | None:
         if (scope == Scope.XXLARGE and not evidence["measured"] and len(source) <= 4096
                 and (match := SIMPLE_JOB.fullmatch(source))
                 and python_file([arg.strip("'\"") for arg in match["job"].split()])):
-            message += (" For a standalone Python file, review the code, inputs and peak working set first. "
-                        "If bounded under the workspace rules, choose 4, 8 or 16 GiB without asking for a "
-                        "memory exception. Keep 24 GiB for unknown or large work. Never downsize to skip a wait.")
+            message += " For a standalone Python file, review the code, inputs and peak working set first."
+            sizes = [LIMITS[s].removesuffix(" GiB") for s in (Scope.MEDIUM, Scope.LARGE, Scope.XLARGE) if s in LIMITS]
+            if sizes:
+                choice = " or ".join(filter(None, (", ".join(sizes[:-1]), sizes[-1])))
+                message += (f" If bounded under the workspace rules, choose {choice} GiB without asking for a "
+                            "memory exception.")
+            message += f" Keep {LIMITS[Scope.XXLARGE]} for unknown or large work. Never downsize to skip a wait."
         return {"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
@@ -1008,7 +1016,6 @@ def decision(event: dict, *, record: bool = False) -> dict | None:
 
 
 if __name__ == "__main__":
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
     event = json.load(sys.stdin)
     result = decision(event, record=bool(event.get("session_id") and event.get("tool_use_id")))
     if result is not None:

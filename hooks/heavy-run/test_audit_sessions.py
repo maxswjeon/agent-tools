@@ -114,6 +114,9 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(audit.classify(False, True, text, 0), "ok")
         self.assertEqual(audit.classify(True, True, "Running as unit: x\n" + text, 75), "other_failure")
         self.assertEqual(audit.classify(True, True, "Failed to connect to user bus", 1), "bus")
+        for text, label in (("medium-run: 8064 MiB admission threshold (x)", "threshold"),
+                            ("small-run: 공용 한도 9 GiB 초과 (x)", "budget")):
+            self.assertEqual(audit.classify(True, True, text, 75), label)
 
     def test_spacing_separates_wait_from_final_refusal(self) -> None:
         message = "2xlarge-run: 2xlarge start spacing (interval=5s) (wait=1s)"

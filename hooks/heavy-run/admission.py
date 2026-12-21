@@ -9,29 +9,35 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import sizing
+
 MIB = 1024 ** 2
 GIB = 1024 * MIB
-HIGH = 34 * GIB
-MAX = 38 * GIB
+PLAN = sizing.load()
+HIGH = PLAN.high * MIB
+MAX = PLAN.max * MIB
 START_SECONDS = 2
-HEAVY = 24 * GIB
-HEAVY_START = 16 * GIB
-MODERATE_START = 20 * GIB
+HEAVY = PLAN.heavy * MIB
+HEAVY_START = PLAN.heavy_start * MIB
+MODERATE_START = PLAN.moderate_start * MIB
 CALM_PSI = 1.0
 MODERATE_PSI = 3.0
 PAUSE_PSI = 5.0
 POLICY = "cache-tiers-v3"
 CACHE_RESERVE = 2 * GIB
-RESERVE = 4 * GIB
+RESERVE = PLAN.reserve * MIB
 CGROUP = Path("/sys/fs/cgroup")
 CONFIG = Path(__file__).with_name("pool-name")
-UNIT = """[Unit]
+
+
+def unit_text(plan: sizing.Plan) -> str:
+    return f"""[Unit]
 Description=Shared memory limit for bounded shell jobs
 
 [Slice]
 MemoryAccounting=yes
-MemoryHigh=34G
-MemoryMax=38G
+MemoryHigh={sizing.limit(plan.high)}
+MemoryMax={sizing.limit(plan.max)}
 MemorySwapMax=0
 """
 
@@ -64,8 +70,8 @@ def number(file: Path) -> int:
     return value
 
 
-def verify(path: Path) -> None:
-    for key, wanted in (("memory.high", HIGH), ("memory.max", MAX), ("memory.swap.max", 0),
+def verify(path: Path, plan: sizing.Plan = PLAN) -> None:
+    for key, wanted in (("memory.high", plan.high * MIB), ("memory.max", plan.max * MIB), ("memory.swap.max", 0),
                         ("memory.oom.group", 0)):
         if number(path / key) != wanted:
             raise ValueError(f"unexpected {path.name}/{key}")
@@ -117,7 +123,7 @@ def bridge_limit(path: Path, limit: int) -> bool:
     """Reserve the full legacy budget outside a temporary child of the pool.
 
     Only increase limits on a populated child. Never reclaim from an existing
-    job to make room. The ordinary pool keeps its fixed 34/38 GiB boundaries.
+    job to make room. The ordinary pool keeps its fixed high and max boundaries.
     """
     if not 0 < limit <= MAX:
         return False
@@ -291,9 +297,9 @@ class Usage:
             return "legacy reservations"
         other = self.outside if self.outside_current is None else self.outside_current
         if total + other > MAX and start < request:
-            return "공용 한도 38 GiB 초과"
+            return f"공용 한도 {sizing.human(PLAN.max)} 초과"
         if working + self.pending + start + other > HIGH:
-            return "34 GiB admission threshold"
+            return f"{sizing.human(PLAN.high)} admission threshold"
         return ""
 
 

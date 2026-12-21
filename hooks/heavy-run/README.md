@@ -13,6 +13,10 @@ the appropriate systemd scope. Each limit includes the job's children.
 | `xlarge-run` | 2 | 16 GiB | Reviewed jobs that need more than 8 GiB and fit in 16 GiB |
 | `2xlarge-run` | 2 | 24 GiB | Unknown inputs, models, full builds and large test suites |
 
+The table and the 34, 38, 24, 16, 20 and 4 GiB figures below are the values
+derived for the reference host: 68.6 GiB of RAM and one 32 GiB zram device.
+Other hosts get their own values, see [Sizing](#sizing).
+
 The table shows concurrency with the shared pool enabled. Each job keeps its
 own limit and zero swap. The pool measures all jobs and their children through
 `memory.current`. It starts reclaiming memory at **34 GiB** and enforces
@@ -87,6 +91,50 @@ error on a configured pool keeps the request pending within the wait budget.
 `2xlarge-run`. These pairs share the original `light-job` and `heavy-job`
 scope names, locks and statistics. Each profile's first scope is unnumbered,
 followed by `-2.scope`, `-3.scope` and so on up to its slot count.
+
+## Sizing
+
+On the first install, `install.py` reads `MemTotal` from `/proc/meminfo` and
+the swap devices from `/proc/swaps`, saves them in MiB to
+`~/.local/libexec/heavy-run/host-memory.json` and derives every limit from
+that file. Without the file the helpers keep the reference host's values.
+
+* Usable RAM is `MemTotal` less 2/9 of the zram swap size. zram keeps
+  swapped pages compressed in RAM, and 2/9 assumes 4.5:1 compression.
+  That is an average. The reference host measured 4.52x over 90 days, but
+  on Dec 17 the ratio fell to 1.38x and zram held 23.68 GiB of RAM.
+* Disk swap is read and saved but changes nothing, because the pool and
+  every job run with `MemorySwapMax=0`.
+* The pool max is 5/8 of usable RAM, rounded down to whole GiB. A host
+  below a 2 GiB pool is refused. High is max less max/8, clamped to 1 to
+  4 GiB. The `MemAvailable` reserve is RAM/16, clamped to 1 to 4 GiB.
+* `2xlarge-run` gets 2/3 of max rounded down to whole GiB, at most 24 GiB.
+  Its reduced starts are 2/3 and 5/6 of that size.
+* A smaller tier exists only below the `2xlarge-run` size. A dropped tier
+  keeps its wrapper as an alias of `2xlarge-run`.
+* Each tier gets `sqrt(2 × max / size)` slots rounded half up, at least 1
+  and at most 4, or 8 for `micro-run`.
+
+The 5/8 share, the 2/9 zram charge and the square-root slot rule are fitted
+so the reference host keeps the limits it already ran with. No other host
+was measured. For example, 16 GiB of RAM (`MemTotal` 16,084 MiB) without
+swap gets a 9 GiB pool with an 8064 MiB high. `micro-run`, `small-run` and
+`medium-run` get 8, 4 and 2 slots, and `2xlarge-run` gets two 6 GiB slots.
+`large-run` and `xlarge-run` become aliases.
+Preview a plan without writing anything. `--ram`, `--zram` and
+`--disk-swap` take GiB and replace the detected values.
+
+```sh
+/usr/bin/python3 -I install.py --plan
+/usr/bin/python3 -I install.py --plan --ram 16 --zram 8
+```
+
+The installer never resizes by itself. It keeps a saved `host-memory.json`
+and refuses a pool unit with different limits. `--check` prints a note to
+stderr when the saved values no longer match the host. To resize, wait
+until no jobs run in the pool, stop the pool slice with
+`systemctl --user stop`, remove `host-memory.json` and the pool unit under
+`~/.config/systemd/user/`, then reinstall.
 
 ## Install on a Linux host
 

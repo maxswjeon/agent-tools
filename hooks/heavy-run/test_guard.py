@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import guard
+import sizing
 
 DENY = [
     "python train.py",
@@ -188,6 +189,29 @@ class GuardTest(unittest.TestCase):
         self.assertEqual(self.run_hook("python batch.py", tool="Read"), "")
         self.assertEqual(self.run_hook("python batch.py", event="PostToolUse"), "")
         self.assertEqual(self.run_hook(r"""python -c 'print("\q")'"""), "")
+
+    def test_small_host_tiers_and_advice(self) -> None:
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "python3 -B compare.py"}}
+
+        def reason() -> str:
+            response = guard.decision(event)
+            if response is None:
+                self.fail("expected a denial")
+            return response["hookSpecificOutput"]["permissionDecisionReason"]
+
+        self.assertIn("choose 4, 8 or 16 GiB without asking for a memory exception. Keep 24 GiB for unknown", reason())
+        limits, runners, wrappers = guard.tiers(sizing.derive(sizing.Host(16084)))
+        self.assertEqual((wrappers["large-run"], wrappers["xlarge-run"], wrappers["light-run"]),
+                         (guard.Scope.XXLARGE, guard.Scope.XXLARGE, guard.Scope.SMALL))
+        with patch.multiple(guard, LIMITS=limits, RUNNERS=runners, WRAPPERS=wrappers):
+            message = guard.retry(guard.Scope.XLARGE)
+            self.assertIn("needs a 6 GiB, zero-swap scope", message)
+            self.assertIn('"$HOME/.local/bin/2xlarge-run"', message)
+            self.assertIn("choose 4 GiB without asking for a memory exception. Keep 6 GiB for unknown", reason())
+        limits, runners, wrappers = guard.tiers(sizing.derive(sizing.Host(4096)))
+        with patch.multiple(guard, LIMITS=limits, RUNNERS=runners, WRAPPERS=wrappers):
+            self.assertNotIn("choose", reason())
+            self.assertIn("Keep 1 GiB for unknown", reason())
 
     def test_large_quoted_script(self) -> None:
         script = "python -c '" + "x = 1\n" * 100_000 + "'"

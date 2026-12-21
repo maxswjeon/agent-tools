@@ -11,6 +11,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import admission
+import sizing
+
 PACKAGE = Path(__file__).resolve().parent
 
 
@@ -27,7 +30,7 @@ class InstallerTest(unittest.TestCase):
         (self.package / "heavy-run").write_bytes(b"#!/bin/sh\nexec true\n")
         (self.package / "run_profiles.py").write_bytes(b"#!/usr/bin/python3\n")
         (self.package / "guard.py").write_bytes(b"#!/usr/bin/python3\n")
-        for helper in ("measured_jobs.py", "history.py", "capture.py", "admission.py"):
+        for helper in ("measured_jobs.py", "history.py", "capture.py", "admission.py", "sizing.py"):
             (self.package / helper).write_bytes((PACKAGE / helper).read_bytes())
         (self.package / "stats.py").write_bytes((PACKAGE / "stats.py").read_bytes())
         self.extra = self.home / ".claude-work"
@@ -89,7 +92,8 @@ class InstallerTest(unittest.TestCase):
         self.assertEqual(snapshots, {path: path.read_bytes() for path in snapshots})
         self.run_installer("--check")
         for missing in (self.home / ".local/bin/xlarge-run", helper, helper.with_name("measured_jobs.py"),
-                        helper.with_name("history.py"), helper.with_name("capture.py")):
+                        helper.with_name("history.py"), helper.with_name("capture.py"),
+                        helper.with_name("sizing.py"), helper.with_name("host-memory.json")):
             missing.unlink()
             result = self.run_installer("--check", check=False)
             self.assertNotEqual(result.returncode, 0)
@@ -109,6 +113,52 @@ class InstallerTest(unittest.TestCase):
         backups = list(backup_dir.iterdir())
         self.assertTrue(backups)
         self.assertTrue(all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in backups))
+
+    def test_plan_prints_json_and_writes_nothing(self) -> None:
+        self.env["PYTHONDONTWRITEBYTECODE"] = "1"
+        snapshot = sorted(self.home.rglob("*"))
+        result = self.run_installer("--plan", "--ram", "16", "--zram", "0", "--disk-swap", "2.5")
+        plan = sizing.derive(sizing.Host(16384, 0, 2560))
+        self.assertEqual(json.loads(result.stdout), {
+            "ram_mib": 16384, "zram_mib": 0, "disk_swap_mib": 2560,
+            "high_mib": plan.high, "max_mib": plan.max, "reserve_mib": plan.reserve, "heavy_mib": plan.heavy,
+            "heavy_start_mib": plan.heavy_start, "moderate_start_mib": plan.moderate_start,
+            "profiles": {name: {"mib": mib, "slots": slots} for name, (mib, slots) in plan.profiles.items()},
+            "aliases": plan.aliases,
+        })
+        self.assertIn("ram_mib", json.loads(self.run_installer("--plan").stdout))
+        self.assertIn("too small", self.run_installer("--plan", "--ram", "1", check=False).stdout)
+        for arguments in (("--ram", "16"), ("--check", "--zram", "0"), ("--plan", "--check"), ("--plan", "--ram", "-1"),
+                          ("--plan", "--ram", "nan"), ("--plan", "--ram", "1", "--zram", "0", "--ram", "x")):
+            self.assertEqual(self.run_installer(*arguments, check=False).returncode, 2, arguments)
+        self.assertEqual(sorted(self.home.rglob("*")), snapshot)
+
+    def test_saved_host_memory_is_kept(self) -> None:
+        self.run_installer()
+        saved = self.home / ".local/libexec/heavy-run/host-memory.json"
+        self.assertEqual(set(json.loads(saved.read_text())), {"ram_mib", "zram_mib", "disk_swap_mib"})
+        self.assertEqual(stat.S_IMODE(saved.stat().st_mode), 0o644)
+        self.assertEqual(self.run_installer("--check").stderr, "")
+        saved.write_text('{"ram_mib": 16084, "zram_mib": 0, "disk_swap_mib": 0}')
+        self.run_installer()
+        self.assertEqual(json.loads(saved.read_text())["ram_mib"], 16084)
+        result = self.run_installer("--check")
+        self.assertTrue(result.stdout.startswith("Verified files"))
+        changed = sizing.derive(sizing.detect()) != sizing.derive(sizing.Host(16084))
+        self.assertEqual("Host memory changed" in result.stderr, changed)
+        # The pool unit follows the saved inputs, not the reference plan.
+        self.env["XDG_CONFIG_HOME"] = str(self.home / ".config")
+        unit = self.home / ".config/systemd/user/app-heavy_run.slice"
+        unit.parent.mkdir(parents=True)
+        unit.write_text(admission.unit_text(sizing.derive(sizing.REFERENCE)))
+        self.assertIn("conflicting unit", self.run_installer("--pool-parent", "app.slice", check=False).stdout)
+        unit.write_text(admission.unit_text(sizing.derive(sizing.Host(16084))))
+        self.assertIn("MemoryHigh=8064M\nMemoryMax=9G\n", unit.read_text())
+        result = self.run_installer("--check", "--pool-parent", "app.slice", check=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertNotIn(str(unit), result.stdout)
+        saved.write_text('{"ram_mib": 16084}')
+        self.assertEqual(self.run_installer(check=False).returncode, 2)
 
     def test_deduplicates_same_claude_directory(self) -> None:
         result = subprocess.run(
