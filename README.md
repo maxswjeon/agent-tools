@@ -1,8 +1,8 @@
 # agent-tools
 
 Sangwan Jeon's skills and hooks for Claude Code and Codex. The skills cover
-pull request reviews and Git worktrees. The optional Linux hook limits memory
-use across concurrent shell jobs.
+pull request reviews and Git worktrees. Optional hooks limit memory use and
+catch commands that could kill their own shell.
 
 ## Skills
 
@@ -54,19 +54,25 @@ checkout and run only the link loop above.
 
 ## Hooks
 
-[heavy-run](hooks/heavy-run/) is a `PreToolUse` hook for Claude Code and
-Codex on Linux. It routes shell jobs to six memory limits from 256 MiB to
-24 GiB. An optional systemd slice caps combined usage at 38 GiB.
+Each `PreToolUse` hook installs separately. Follow the instructions for the
+hooks you want to enable on each machine.
 
-Skills and hooks install separately. Review the [host requirements and
-installation steps](hooks/heavy-run/README.md#install-on-a-linux-host) before
-enabling the hook on each machine.
+| Hook | Client | What it does |
+| --- | --- | --- |
+| [heavy-run](hooks/heavy-run/README.md#install-on-a-linux-host) | Claude Code and Codex on Linux | Routes shell jobs to six memory limits from 256 MiB to 24 GiB. An optional systemd slice caps combined usage at 38 GiB. |
+| [self-match-guard](hooks/self-match-guard/) | Claude Code · Bash and PowerShell | Blocks process lookups that would kill their own shell or keep a polling loop running. Warns when the shell affects a count or test. |
 
 ## Development
 
-Run the hook tests from the repository root with
-`/usr/bin/python3 -m unittest discover -s hooks/heavy-run`. The PR skills
-include offline checks such as `python3 skills/address-pr-comments/pr_state.py --self-test`.
+Run the hook tests from the repository root.
+
+```sh
+/usr/bin/python3 -m unittest discover -s hooks/heavy-run
+python3 -I hooks/self-match-guard/self_match_guard.py --self-test
+```
+
+The PR skills include offline checks such as
+`python3 skills/address-pr-comments/pr_state.py --self-test`.
 
 The [Git ignore rules](.gitignore) list the directories shipped here. Add
 `!/skills/<name>/` or `!/hooks/<name>/` for each new component. Keep private

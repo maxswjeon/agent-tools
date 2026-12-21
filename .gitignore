@@ -13,6 +13,7 @@
 !/hooks/
 /hooks/*
 !/hooks/heavy-run/
+!/hooks/self-match-guard/
 
 *.bak
 *.bak-*
