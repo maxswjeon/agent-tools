@@ -120,7 +120,11 @@ def reason(detail: str) -> str:
 def classify(failed: bool, wrapped: bool, output: str, code: int | None) -> str:
     if not failed:
         return "ok"
-    if HOOK.search(output[:2048]):
+    if hook := HOOK.search(output[:2048]):
+        # A failed test can quote the retry message in its assertion.
+        prefix = output[:hook.start()]
+        if "Traceback (most recent call last):" in prefix and "AssertionError:" in prefix:
+            return "other_failure"
         return "hook"
     if wrapped and "Running as unit:" not in output:
         if code in (None, 75) and (match := REJECTION.search(output[:2048])):
@@ -309,7 +313,9 @@ class Audit:
                 event = json.loads(line)
                 ts, policy, outer, required = (event[k] for k in ("time", "policy", "outer", "required"))
                 if (not all(type(v) is int for v in (ts, policy, outer, required))
-                        or policy not in (1, 2, 3, 4) or not -1 <= outer < len(names) or not 1 <= required < len(names)
+                        or policy not in (1, 2, 3, 4, 5, 6, 7) or not -1 <= outer < len(names) or not 1 <= required < len(names)
+                        or ("via_shell" in event and (policy < 5 or outer not in (3, 4, 5)
+                            or required != 6 or type(event["via_shell"]) is not bool))
                         or type(event["measured"]) is not bool):
                     raise ValueError
                 self.coverage.setdefault("guard_first_epoch", ts)
@@ -318,6 +324,8 @@ class Audit:
                 if window:
                     prefix = "mixed" if outer == -1 else names[outer]
                     suffix = " measured" if event["measured"] else ""
+                    if "via_shell" in event:
+                        suffix += " shell" if event["via_shell"] else " non-shell"
                     window.guard[f"v{policy} {prefix} -> {names[required]}{suffix}"] += 1
             except (ValueError, KeyError, TypeError):
                 self.coverage["invalid_guard_block"] += 1

@@ -350,6 +350,9 @@ running it. A quoted here-doc delimiter keeps dollar signs and backticks in
 replacement strings literal.
 
 - Common path, file metadata and version checks can run directly.
+  A direct import of `find_spec` from `importlib.util` qualifies when followed
+  only by print calls showing the lookup for literal top-level module names.
+  A dotted name can import its parent and does not qualify for this exception.
 - A single `read(n)` or `readline(n)` can sample up to 4,096 characters in
   text mode or 4,096 bytes in binary mode. The count must be a known integer.
   A slice after an unrestricted read requires a verified small file.
@@ -391,6 +394,10 @@ For inline arithmetic up to 4,096 characters, the hook recognizes
 `2**20` and `2**30` as MiB and GiB conversion factors when used only
 as divisors. The calculation still requires its normal memory profile.
 Using the same power for an allocation keeps the 24 GiB requirement.
+A single Python `print` of literal integer products and ratios can use
+`micro-run` within 1,024 source characters. Each operand must be an integer
+literal from 0 through 999,999. Only multiplication and true division qualify.
+Sequence repetition, variables, additional calls and loops keep their usual checks.
 Short scalar loops using only Python's `math` module can use `small-run`
 for squares of supported math results, `2**0.5` and base-ten powers with
 a true division as the exponent. This check accepts at most 1,024 source
@@ -470,11 +477,22 @@ For denials with session and tool metadata, the hook also writes a private
 1 MiB runtime log, `guard-blocks.jsonl`. Its fields are the time, policy
 version, required tier, literal leading wrapper tier and whether the
 registered job lookup matched. No command text, paths or identifiers are
-recorded. Versions 1 through 4 use the six tiers in ascending order from 1 to 6.
+recorded. Versions 1 through 7 use the six tiers in ascending order from 1 to 6.
 Version 2 recognizes the binary unit divisors described above.
 Version 3 also treats `-IB` and `-BI` like `-I -B` when a medium, large or
 xlarge wrapper directly launches a reviewed Python script.
 Version 4 recognizes the bounded scalar math loops described above.
+Version 5 recognizes the single print of literal products and ratios described above.
+For a single medium, large or xlarge wrapper asked to retry at 24 GiB, it also
+records whether the wrapper directly invoked a shell. This boolean distinguishes
+shell pipelines from direct invocations without storing arguments.
+Version 6 also recognizes the direct import of `find_spec` described above.
+Version 7 accepts a top-level assignment of a fixed `re.compile` pattern
+after a plain `import re` and simple SQLite setup at the 4 GiB tier.
+The pattern must be a string literal of at most 512 characters without
+an opening brace. The only optional flag is `re.I` or `re.IGNORECASE`.
+Other calls and imports still receive their usual checks.
+The audit counts Python assertions quoting a retry message as ordinary failures.
 Zero means no recognized leading wrapper. Mixed commands use -1.
 The audit groups these as `guard_diagnostics`. They may overlap with
 both shell and provider records. A missing log or a period with no

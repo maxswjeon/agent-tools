@@ -97,6 +97,17 @@ PASS = [
 
 
 class GuardTest(unittest.TestCase):
+    def test_reviewed_tier_blocks_only_record_shell_indicator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, patch("run_profiles.runtime_dir", return_value=Path(tmp)):
+            for source in ("medium-run bash -c 'python private.py'", "large-run python -c 'import torch'",
+                           "xlarge-run python -I private.py"):
+                event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": source}}
+                self.assertEqual(guard.decision(event, record=True), guard.decision(event))
+            lines = (Path(tmp) / "guard-blocks.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(line)["via_shell"] for line in lines], [True, False])
+            for line in lines:
+                self.assertEqual(set(json.loads(line)), {"time", "policy", "required", "outer", "measured", "via_shell"})
+
     def test_private_block_evidence_does_not_change_decisions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch("run_profiles.runtime_dir", return_value=Path(tmp)):
             path = Path(tmp) / "guard-blocks.jsonl"
@@ -109,7 +120,7 @@ class GuardTest(unittest.TestCase):
             self.assertEqual([r["outer"] for r in records], [2, 0, -1])
             for row in records:
                 self.assertEqual(set(row), {"time", "policy", "outer", "required", "measured"})
-                self.assertEqual((row["policy"], row["required"], row["measured"]), (4, 6, False))
+                self.assertEqual((row["policy"], row["required"], row["measured"]), (7, 6, False))
                 self.assertIs(type(row["time"]), int)
 
     def test_block_diagnostics_are_bounded_and_optional(self) -> None:

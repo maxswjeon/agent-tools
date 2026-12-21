@@ -21,19 +21,30 @@ class AuditTest(unittest.TestCase):
                        dict(record, policy=2, outer=-1, required=1),
                        dict(record, policy=3, outer=3),
                        dict(record, policy=4, outer=1, required=2),
+                       dict(record, policy=5, outer=0, required=1),
+                       dict(record, policy=5, outer=3, via_shell=True),
+                       dict(record, policy=5, outer=4, via_shell=False),
+                       dict(record, policy=6, outer=3, via_shell=True),
+                       dict(record, policy=7, outer=3, via_shell=False),
+                       dict(record, policy=5, outer=4, via_shell="private"),
                        dict(record, time=30), dict(record, required="private"), dict(record, policy=99)]
             path = Path(tmp) / "guard-blocks.jsonl"
             path.write_text("".join(json.dumps(r) + "\n" for r in samples))
             path.chmod(0o600)
             query.guard_blocks()
-            self.assertEqual(query.coverage["invalid_guard_block"], 2)
+            self.assertEqual(query.coverage["invalid_guard_block"], 3)
             first, second = (w.report() for w in query.windows)
             self.assertEqual(first["guard_diagnostics"], {"v1 mixed -> 2xlarge": 1})
             self.assertEqual(second["guard_diagnostics"], {"v1 small -> 2xlarge": 1,
                                                             "v1 none -> 2xlarge measured": 1,
                                                             "v2 mixed -> micro": 1,
                                                             "v3 medium -> 2xlarge": 1,
-                                                            "v4 micro -> small": 1})
+                                                            "v4 micro -> small": 1,
+                                                            "v5 none -> micro": 1,
+                                                            "v5 medium -> 2xlarge shell": 1,
+                                                            "v5 large -> 2xlarge non-shell": 1,
+                                                            "v6 medium -> 2xlarge shell": 1,
+                                                            "v7 medium -> 2xlarge non-shell": 1})
             self.assertFalse(second["provider_hook_blocks"])
             self.assertEqual(second["admissions"]["n"], 0)
 
@@ -91,6 +102,11 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(data["moderate_psi"]["n"], 3)
 
     def test_do_not_label_ordinary_failures_or_printed_logs_as_capacity(self) -> None:
+        hook = "This job needs a 24 GiB, zero-swap scope."
+        assertion = "Traceback (most recent call last):\n  File ...\nAssertionError: " + hook
+        self.assertEqual(audit.classify(True, True, assertion, 1), "other_failure")
+        self.assertEqual(audit.classify(True, False, assertion, None), "other_failure")
+        self.assertEqual(audit.classify(True, True, hook + "\n" + assertion, 1), "hook")
         text = "medium-run: 34 GiB admission threshold (wait=10s)"
         self.assertEqual(audit.classify(True, True, text, 75), "threshold")
         self.assertEqual(audit.classify(True, False, text, 75), "other_failure")

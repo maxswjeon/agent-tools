@@ -13,6 +13,74 @@ def inline(source: str) -> str:
 
 
 class RoutingTest(unittest.TestCase):
+    def test_literal_regex_preserves_sqlite_tier(self) -> None:
+        prefix = ("import sqlite3, pathlib, re, json\n"
+                  "path = pathlib.Path.home() / 'example.db'\n"
+                  "db = sqlite3.connect(path)\ndb.execute('pragma query_only=on')\n")
+        for flag in ("", ", re.I", ", re.IGNORECASE"):
+            body = (prefix + f"rx = re.compile('apple|pear'{flag})\n"
+                    "for row in db.execute('select fruit from basket'):\n"
+                    "    if rx.search(row[0]): print(row[0])")
+            cmd = "python3 - <<'PY'\n" + body + "\nPY"
+            self.assertEqual(self.route(cmd), "medium-run")
+            self.assertEqual(self.route("small-run " + cmd), "medium-run")
+            self.assertEqual(self.route("medium-run " + cmd), "direct")
+            self.assertEqual(self.route("medium-run " + cmd + "\npython train.py"), "2xlarge-run")
+
+    def test_regex_cannot_exempt_dynamic_or_unbounded_work(self) -> None:
+        safe = "rx = re.compile('apple|pear', re.I)"
+        for source in (
+            "rx = compile('1', 'a', 'eval')", "rx = other.compile('x')", "rx = re.compile(pattern)",
+            "rx = re.compile('x' * n)", "rx = re.compile('x', flags)", "rx = re.compile('a{10000000}')",
+            "rx = re.compile('" + 'x' * 513 + "')", "rx = re.compile('x', re.I, extra)",
+            "rx = re.compile('x', flags=re.I)", "re = other; " + safe, "import json as re; " + safe,
+            "re.compile = something; " + safe, "setattr(re, 'compile', fn); " + safe,
+            "globals().update(bindings); " + safe, "for re in modules: " + safe,
+            "def f(re): " + safe, "rx = [re.compile(p) for p in patterns]",
+            "from re import compile; compile('x')", "import re as alias; alias.compile('x')",
+            safe + "; import torch", safe + "; exec(body)", safe + "; x = cur.fetchall()",
+            safe + "; import sys; print(sys.stdin.read())", safe + "; print(2**100000000)",
+            safe + "; other.compile('x')", safe + "; import subprocess",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.route("medium-run " + inline("import re, sqlite3\n" + source)), "2xlarge-run")
+        self.assertEqual(self.route("medium-run " + inline(safe)), "2xlarge-run")
+
+    def test_top_level_module_probes_match_qualified_lookup(self) -> None:
+        prefix = "from importlib.util import find_spec; "
+        probe = inline(prefix + "print(find_spec('json')); print(find_spec('missing_module'))")
+        self.assertEqual(self.route(probe), "direct")
+        self.assertEqual(self.route("medium-run bash -c " + shlex.quote(probe + " && echo done")), "direct")
+        self.assertEqual(self.route(probe + " && python train.py"), "2xlarge-run")
+        for source in (
+            prefix + "print(find_spec('pkg.child'))", prefix + "print(find_spec(name))",
+            prefix + "print(find_spec(input()))", prefix + "print(find_spec('json')); import torch",
+            prefix + "print(find_spec('json')); print(open('data').read())",
+            prefix + "find_spec = other; print(find_spec('json'))",
+            "from importlib.util import find_spec as probe; print(probe('json'))",
+            "from other import find_spec; print(find_spec('json'))",
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(self.route(inline(source)), "2xlarge-run")
+
+    def test_literal_products_only_need_micro(self) -> None:
+        for source in ("print(7 * 8 / 4, 2 * 3 / 5, 3 * 9 / 2)", "print(9 * 12)"):
+            command = inline(source)
+            self.assertEqual(self.route(command), "micro-run")
+            self.assertEqual(self.route("echo ready && micro-run " + command), "direct")
+            self.assertEqual(self.route("micro-run " + command + " && python train.py"), "2xlarge-run")
+
+    def test_literal_products_do_not_exempt_other_work(self) -> None:
+        for source in ("print('x' * 500)", "print([0] * 500)", "print(x * 3)", "print(3 * 4, f())",
+                       "print(3 * 4, end='')", "print(3 * 4); print(0)", "print(3 * 4)" + " " * 1024,
+                       "for i in range(5): print(3 * 4)", "print(3 * 4, open('file').read())"):
+            with self.subTest(source=source):
+                self.assertEqual(self.route("micro-run " + inline(source)), "small-run")
+        for source in ("print(3 * 1000000)", "print(3 * 4, 2**9999999)", "print(3 * 4, input())",
+                       "print(3 * 4, 'x' * 99999999)", "print(3 * 4); import numpy"):
+            with self.subTest(source=source):
+                self.assertEqual(self.route("micro-run " + inline(source)), "2xlarge-run")
+
     def test_small_scalar_math_loops_still_need_a_wrapper(self) -> None:
         for source in (
             ("import math\nfor a,b in [(-1.5,-4.0),(-3.0,-2.5)]:\n"

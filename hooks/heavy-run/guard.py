@@ -119,7 +119,22 @@ def commands(source: str) -> list[Command]:
     return [part for part in parts if part.args]
 
 
+def printed_spec_lookup(stmt: ast.stmt) -> bool:
+    """Dotted names can import a parent package, so only accept literal top-level names."""
+    match stmt:
+        case ast.Expr(value=ast.Call(func=ast.Name(id="print"), keywords=[], args=[
+            ast.Call(func=ast.Name(id="find_spec"), keywords=[], args=[ast.Constant(value=name)])
+        ])):
+            return isinstance(name, str) and name.isidentifier()
+    return False
+
+
 def metadata_probe(tree: ast.Module) -> bool:
+    match tree.body:
+        case [ast.ImportFrom(module="importlib.util", level=0, names=[
+            ast.alias(name="find_spec", asname=None)
+        ]), *probes] if probes and all(printed_spec_lookup(stmt) for stmt in probes):
+            return True
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [node.module or ""] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
@@ -560,6 +575,59 @@ def bounded_math_loop(tree: ast.Module) -> bool:
         return False
 
 
+def literal_products(tree: ast.Module) -> bool:
+    """Only a single print of small integer products and ratios. Never evaluate it."""
+    if len(tree.body) != 1 or not isinstance(tree.body[0], ast.Expr):
+        return False
+    call = tree.body[0].value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+            and call.func.id == "print" and not call.keywords):
+        return False
+    for arg in call.args:
+        for node in ast.walk(arg):
+            if isinstance(node, ast.Constant) and type(node.value) is int and 0 <= node.value < 1_000_000:
+                continue
+            if not isinstance(node, (ast.BinOp, ast.Mult, ast.Div)):
+                return False
+    return True
+
+
+def literal_regex(tree: ast.Module, call: ast.Call) -> bool:
+    """Recognize a fixed stdlib pattern without running or compiling it."""
+    if not (isinstance(call.func, ast.Attribute) and call.func.attr == "compile"
+            and isinstance(call.func.value, ast.Name) and call.func.value.id == "re"
+            and not call.keywords and 1 <= len(call.args) <= 2):
+        return False
+    pattern = call.args[0]
+    if not (isinstance(pattern, ast.Constant) and isinstance(pattern.value, str)
+            and len(pattern.value) <= 512 and "{" not in pattern.value):
+        return False
+    if len(call.args) == 2:
+        flag = call.args[1]
+        if not (isinstance(flag, ast.Attribute) and flag.attr in {"I", "IGNORECASE"}
+                and isinstance(flag.value, ast.Name) and flag.value.id == "re"):
+            return False
+    # Only a top-level assignment after plain imports and simple database
+    # setup. Do not guess at the identity of a shadowed module or method.
+    imported = False
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Import) and all(a.asname is None for a in stmt.names):
+            imported |= any(a.name == "re" for a in stmt.names)
+            continue
+        if (isinstance(stmt, ast.Assign) and len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name) and stmt.targets[0].id != "re"):
+            if stmt.value is call:
+                return imported
+        elif not isinstance(stmt, ast.Expr):
+            return False
+        for node in ast.walk(stmt.value):
+            if isinstance(node, ast.Name) and node.id == "re":
+                return False
+            if isinstance(node, ast.Call) and call_name(node) not in {"home", "connect", "execute"}:
+                return False
+    return False
+
+
 def limited_inline(tree: ast.Module, length: int) -> Scope:
     """Choose a minimum scope. Larger jobs may always request more memory."""
     scope = Scope.MICRO if length <= 4096 else Scope.LIGHT
@@ -598,6 +666,9 @@ def limited_inline(tree: ast.Module, length: int) -> Scope:
                 scope = Scope.MEDIUM
         if isinstance(node, ast.Call):
             op = call_name(node)
+            if op == "compile" and literal_regex(tree, node):
+                scope = Scope.MEDIUM
+                continue
             if not op or op in HEAVY_CALLS:
                 return Scope.HEAVY
             if op in MEDIUM_CALLS:
@@ -637,6 +708,8 @@ def inline_scope(code: str | None, cwd: str | None = None, literal: bool = False
             return Scope.HEAVY
         if len(code) <= 8192 and bounded_inline(tree, cwd):
             return Scope.DIRECT
+        if len(code) <= 1024 and literal_products(tree):
+            return Scope.MICRO
         return limited_inline(tree, len(code))
     except (SyntaxError, ValueError, RecursionError):
         return Scope.HEAVY
@@ -872,7 +945,10 @@ def record_block(source: str, scope: Scope, measured: bool) -> None:
         outer = -1
         if len(parts) == 1:
             outer = int(WRAPPERS.get(os.path.basename(parts[0].args[0]), Scope.DIRECT))
-        row = {"time": int(time.time()), "policy": 4, "required": int(scope), "outer": outer, "measured": measured}
+        row = {"time": int(time.time()), "policy": 7, "required": int(scope), "outer": outer, "measured": measured}
+        if (outer in (Scope.MEDIUM, Scope.LARGE, Scope.XLARGE) and scope == Scope.XXLARGE
+                and len(parts[0].args) > 1):
+            row["via_shell"] = os.path.basename(parts[0].args[1]) in {"sh", "bash", "dash", "zsh"}
         data = (json.dumps(row) + "\n").encode()
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
         with os.fdopen(os.open(directory / "guard-blocks.jsonl", flags, 0o600), "ab", buffering=0) as stream:
