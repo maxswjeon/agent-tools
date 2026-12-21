@@ -106,7 +106,7 @@ that file. Without the file the helpers keep the reference host's values.
 * Disk swap is read and saved but changes nothing, because the pool and
   every job run with `MemorySwapMax=0`.
 * The pool max is 5/8 of usable RAM, rounded down to whole GiB. A host
-  below a 2 GiB pool is refused. High is max less max/8, clamped to 1 to
+  below a 4 GiB pool is refused. High is max less max/8, clamped to 1 to
   4 GiB. The `MemAvailable` reserve is RAM/16, clamped to 1 to 4 GiB.
 * `2xlarge-run` gets 2/3 of max rounded down to whole GiB, at most 24 GiB.
   Its reduced starts are 2/3 and 5/6 of that size.
@@ -130,7 +130,9 @@ Preview a plan without writing anything. `--ram`, `--zram` and
 ```
 
 The installer never resizes by itself. It keeps a saved `host-memory.json`
-and refuses a pool unit with different limits. `--check` prints a note to
+and refuses a pool unit with different limits. Upgrading an install made
+before `host-memory.json` existed saves the reference host's values, which
+that install already runs with. `--check` prints a note to
 stderr when the saved values no longer match the host. To resize, wait
 until no jobs run in the pool, stop the pool slice with
 `systemctl --user stop`, remove `host-memory.json` and the pool unit under

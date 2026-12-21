@@ -46,7 +46,7 @@ class SizingTest(unittest.TestCase):
             for zram in (0, ram // 2, ram):
                 for disk in (0, 8 * GIB):
                     host = Host(ram, zram, disk)
-                    if (ram - zram * 2 // 9) * 5 // 8 < 2048:
+                    if (ram - zram * 2 // 9) * 5 // 8 < 4096:
                         with self.subTest(host=host), self.assertRaises(ValueError):
                             derive(host)
                         continue
@@ -58,6 +58,7 @@ class SizingTest(unittest.TestCase):
                         self.assertLessEqual(sizes[-1], plan.max)
                         self.assertEqual(sizes[-1], plan.heavy)
                         self.assertLess(plan.high, plan.max)
+                        self.assertLess(plan.heavy, plan.high)
                         self.assertLessEqual(plan.heavy, 24576)
                         self.assertLessEqual(plan.moderate_start, plan.heavy)
                         self.assertLessEqual(plan.heavy_start, plan.moderate_start)

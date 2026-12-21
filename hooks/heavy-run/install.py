@@ -138,7 +138,9 @@ def main() -> int:
             if saved_host.exists():
                 plan = sizing.load(saved_host)
             else:
-                host = sizing.detect()
+                # An install from before host-memory.json already runs the reference plan.
+                legacy = (home / ".local/libexec/heavy-run/admission.py").exists()
+                host = sizing.REFERENCE if legacy else sizing.detect()
                 plan = sizing.derive(host)
                 changes.append((saved_host, (json.dumps(sizing.inputs(host)) + "\n").encode(), 0o644, None))
             marker = home / ".local/libexec/heavy-run/pool-name"

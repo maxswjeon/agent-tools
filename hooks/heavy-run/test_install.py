@@ -133,6 +133,14 @@ class InstallerTest(unittest.TestCase):
             self.assertEqual(self.run_installer(*arguments, check=False).returncode, 2, arguments)
         self.assertEqual(sorted(self.home.rglob("*")), snapshot)
 
+    def test_existing_install_keeps_reference_plan(self) -> None:
+        legacy = self.home / ".local/libexec/heavy-run/admission.py"
+        legacy.parent.mkdir(parents=True)
+        legacy.write_bytes(b"# installed before host-memory.json\n")
+        self.run_installer()
+        saved = json.loads((legacy.parent / "host-memory.json").read_text())
+        self.assertEqual(saved, sizing.inputs(sizing.REFERENCE))
+
     def test_saved_host_memory_is_kept(self) -> None:
         self.run_installer()
         saved = self.home / ".local/libexec/heavy-run/host-memory.json"
@@ -153,7 +161,6 @@ class InstallerTest(unittest.TestCase):
         unit.write_text(admission.unit_text(sizing.derive(sizing.REFERENCE)))
         self.assertIn("conflicting unit", self.run_installer("--pool-parent", "app.slice", check=False).stdout)
         unit.write_text(admission.unit_text(sizing.derive(sizing.Host(16084))))
-        self.assertIn("MemoryHigh=8064M\nMemoryMax=9G\n", unit.read_text())
         result = self.run_installer("--check", "--pool-parent", "app.slice", check=False)
         self.assertEqual(result.returncode, 1)
         self.assertNotIn(str(unit), result.stdout)

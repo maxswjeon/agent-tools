@@ -208,10 +208,10 @@ class GuardTest(unittest.TestCase):
             self.assertIn("needs a 6 GiB, zero-swap scope", message)
             self.assertIn('"$HOME/.local/bin/2xlarge-run"', message)
             self.assertIn("choose 4 GiB without asking for a memory exception. Keep 6 GiB for unknown", reason())
-        limits, runners, wrappers = guard.tiers(sizing.derive(sizing.Host(4096)))
+        limits, runners, wrappers = guard.tiers(sizing.derive(sizing.Host(8192)))
         with patch.multiple(guard, LIMITS=limits, RUNNERS=runners, WRAPPERS=wrappers):
             self.assertNotIn("choose", reason())
-            self.assertIn("Keep 1 GiB for unknown", reason())
+            self.assertIn("Keep 3 GiB for unknown", reason())
 
     def test_large_quoted_script(self) -> None:
         script = "python -c '" + "x = 1\n" * 100_000 + "'"

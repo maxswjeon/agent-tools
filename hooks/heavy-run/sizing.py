@@ -47,9 +47,10 @@ def derive(host: Host) -> Plan:
     usable = host.ram - host.zram * 2 // 9
     # host.disk is read but unused: the pool and every job scope run with MemorySwapMax=0.
     pool = usable * 5 // 8 // 1024 * 1024
-    if pool < 2048:
+    # Below 4 GiB the 2xlarge size would reach the pool's high threshold.
+    if pool < 4096:
         raise ValueError(f"host too small: {host.ram} MiB RAM and {host.zram} MiB zram "
-                         f"leave a {pool} MiB pool, below the 2048 MiB minimum")
+                         f"leave a {pool} MiB pool, below the 4096 MiB minimum")
     heavy = min(24576, pool * 2 // 3 // 1024 * 1024)
     profiles: dict[str, tuple[int, int]] = {}
     for name, mib, _, cap in LADDER:
@@ -66,8 +67,10 @@ def derive(host: Host) -> Plan:
 
 
 def detect(meminfo: Path = Path("/proc/meminfo"), swaps: Path = Path("/proc/swaps")) -> Host:
-    total = next(int(line.split()[1]) for line in meminfo.read_text().splitlines()
-                 if line.startswith("MemTotal:"))
+    total = next((int(line.split()[1]) for line in meminfo.read_text().splitlines()
+                  if line.startswith("MemTotal:")), None)
+    if total is None:
+        raise ValueError(f"no MemTotal in {meminfo}")
     zram = disk = 0
     for line in swaps.read_text().splitlines()[1:]:
         if line.strip():
@@ -90,6 +93,8 @@ def load(path: Path = FILE) -> Plan:
             data = json.loads(stream.read(4096))
     except FileNotFoundError:
         return derive(REFERENCE)
+    except (ValueError, RecursionError) as error:
+        raise ValueError(f"invalid {path}") from error
     if (not isinstance(data, dict) or set(data) != set(KEYS)
             or not all(type(value) is int and 0 <= value < 2**40 for value in data.values())):
         raise ValueError(f"invalid {path}")

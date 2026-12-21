@@ -277,7 +277,7 @@ def main(program: str, args: list[str]) -> int:
         job, learning = lookup_job(args, os.getcwd())
     if auto:
         name = ALIASES.get(job.runner, job.runner) if job else "2xlarge-run"
-    elif job and job.replace_wrapper == name:
+    elif job and job.replace_wrapper == sizing.LEGACY.get(program, program):
         # Only an explicitly migrated, exact service command can change slots.
         name = ALIASES.get(job.runner, job.runner)
     if query == "--resolve":
