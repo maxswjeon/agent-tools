@@ -19,9 +19,16 @@ if __name__ == "__main__":
 
 import admission
 import history
+import sizing
 from run_profiles import PROFILES, SPACING_REASON, runtime_dir
 
 HOME = Path.home()
+# The audit runs from a checkout. The launcher charges starts by the installed plan.
+try:
+    PLAN = sizing.load(HOME / ".local/libexec/heavy-run/host-memory.json")
+except (OSError, ValueError) as error:
+    print(f"{error}, counting reduced starts by the reference plan", file=sys.stderr)
+    PLAN = sizing.derive(sizing.REFERENCE)
 T3 = HOME / ".t3/userdata"
 AUDIT = Path("/mnt/audit/claude")
 NAMES = {p.base: name.removesuffix("-run") for name, p in PROFILES.items()}
@@ -29,8 +36,8 @@ HOOK = re.compile(r"This job needs (?:a|the shared) (\d+ [MG]iB), zero-swap scop
 WRAPPER = re.compile(r"\b(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run\b")
 REJECTION = re.compile(
     r"(?:^|\s)(?:(?:micro|small|light|medium|large|xlarge|2xlarge|heavy|auto)-run: )?"
-    r"(슬롯 \d+개가 모두 사용 중|공용 한도 38 GiB 초과|host or ancestor headroom|"
-    r"memory pressure|34 GiB admission threshold|legacy reservations|admission lock busy|"
+    r"(슬롯 \d+개가 모두 사용 중|공용 한도 \d+ [MG]iB 초과|host or ancestor headroom|"
+    r"memory pressure|\d+ [MG]iB admission threshold|legacy reservations|admission lock busy|"
     rf"memory sample unavailable|{re.escape(SPACING_REASON)})"
 )
 LIMIT = 16 * 1024**2
@@ -108,9 +115,11 @@ def paths(since: float, coverage: Counter) -> Iterator[tuple[str, Path]]:
 
 
 def reason(detail: str) -> str:
+    if re.match(r"\d+ [MG]iB admission threshold", detail):
+        return "threshold"
     for prefix, category in (("슬롯", "slots"), ("공용 한도", "budget"), ("legacy", "legacy"),
                              ("memory pressure", "psi"), ("host or ancestor", "headroom"),
-                             ("34 GiB", "threshold"), ("admission lock", "lock"), ("memory sample", "sample"),
+                             ("admission lock", "lock"), ("memory sample", "sample"),
                              (SPACING_REASON, "spacing")):
         if detail.startswith(prefix):
             return category
@@ -380,7 +389,8 @@ def waits(events: list[dict]) -> dict:
         result["memory"] = {
             "n": len(snapshots),
             "reduced_starts": sum(e.get("profile") == "heavy-job" and
-                                  e.get("start_bytes") in (admission.HEAVY_START, admission.MODERATE_START)
+                                  e.get("start_bytes") in (PLAN.heavy_start * admission.MIB,
+                                                           PLAN.moderate_start * admission.MIB)
                                   for e in grants),
             "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in grants if e.get("prior_block")),
         }
@@ -389,7 +399,7 @@ def waits(events: list[dict]) -> dict:
                 "n": len(moderate),
                 "denied": sum(not e["admitted"] for e in moderate),
                 "starts_at_20g": sum(e["admitted"] and e.get("profile") == "heavy-job"
-                                     and e.get("start_bytes") == admission.MODERATE_START for e in moderate),
+                                     and e.get("start_bytes") == PLAN.moderate_start * admission.MIB for e in moderate),
                 "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in moderate
                                                      if e["admitted"] and e.get("prior_block")),
             }

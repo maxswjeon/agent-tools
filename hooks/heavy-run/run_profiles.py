@@ -14,6 +14,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admission
+import sizing
 
 
 class Profile(NamedTuple):
@@ -23,7 +24,7 @@ class Profile(NamedTuple):
 
     @property
     def limit(self) -> str:
-        return f"{self.mib // 1024}G" if self.mib % 1024 == 0 else f"{self.mib}M"
+        return sizing.limit(self.mib)
 
     @property
     def units(self) -> tuple[str, ...]:
@@ -31,15 +32,9 @@ class Profile(NamedTuple):
 
 
 # Preserve legacy unit names, locks, and journal history across upgrades.
-PROFILES = {
-    "micro-run": Profile(256, 8, "micro-job"),
-    "small-run": Profile(1024, 4, "light-job"),
-    "medium-run": Profile(4096, 4, "medium-job"),
-    "large-run": Profile(8192, 3, "large-job"),
-    "xlarge-run": Profile(16384, 2, "xlarge-job"),
-    "2xlarge-run": Profile(24576, 2, "heavy-job"),
-}
-ALIASES = {"light-run": "small-run", "heavy-run": "2xlarge-run"}
+BASES = {name: base for name, _, base, _ in sizing.LADDER}
+PROFILES = {name: Profile(mib, slots, BASES[name]) for name, (mib, slots) in admission.PLAN.profiles.items()}
+ALIASES = admission.PLAN.aliases
 BUDGET_MIB = admission.MAX // admission.MIB
 UNIT_MIB = {unit: p.mib for p in PROFILES.values() for unit in p.units}
 HEAVY_SPACING = 5
@@ -142,7 +137,7 @@ def attempt(profile: Profile, status: bool, spacing: int) -> tuple[str | None, s
         else:
             info = "fallback=pool not configured or incompatible ancestor"
             boundary = "--slice-inherit"
-            reason = "공용 한도 38 GiB 초과" if used + profile.mib > BUDGET_MIB else ""
+            reason = f"공용 한도 {sizing.human(BUDGET_MIB)} 초과" if used + profile.mib > BUDGET_MIB else ""
             slots = {"heavy-job": 1, "medium-job": 2}.get(profile.base, profile.slots)
         info += f" nominal={used} MiB busy={','.join(sorted(busy)) or '-'}"
         if view and view.limits:
@@ -276,15 +271,16 @@ def main(program: str, args: list[str]) -> int:
         return 0 if args else 2
     job = None
     learning = "below_learning_tier"
-    if auto or (name in PROFILES and PROFILES[name].mib >= 4096):
+    # On small hosts 2xlarge-run is below 4 GiB and stands in for the dropped tiers.
+    if auto or name == "2xlarge-run" or (name in PROFILES and PROFILES[name].mib >= 4096):
         from measured_jobs import lookup_job
 
         job, learning = lookup_job(args, os.getcwd())
     if auto:
-        name = job.runner if job else "2xlarge-run"
-    elif job and job.replace_wrapper == name:
+        name = ALIASES.get(job.runner, job.runner) if job else "2xlarge-run"
+    elif job and job.replace_wrapper == program:
         # Only an explicitly migrated, exact service command can change slots.
-        name = job.runner
+        name = ALIASES.get(job.runner, job.runner)
     if query == "--resolve":
         print(name)
         return 0
@@ -304,12 +300,14 @@ def main(program: str, args: list[str]) -> int:
         for key, item in PROFILES.items():
             aliases = ", ".join(alias for alias, target in ALIASES.items() if key == target)
             print(f"{key:13} {item.limit:>6}  {item.slots:>5}  {aliases}".rstrip())
-        print("Shared pool: 34 GiB high, 38 GiB max, zero swap. Check --status for fallback mode.")
+        print(f"Shared pool: {sizing.human(admission.PLAN.high)} high, {sizing.human(BUDGET_MIB)} max, zero swap. "
+              "Check --status for fallback mode.")
         return 0
     if not args or args[0] == "--help":
         print(f"{program} COMMAND [ARG ...]")
         print(f"{name}  최대 {profile.slots}개, 자식 포함 {profile.limit}, 스왑 0")
-        print("공용 상한 38 GiB, 시작 기준 34 GiB. 최대 10초 대기 후 거절 시 종료 코드 75를 반환합니다.")
+        print(f"공용 상한 {sizing.human(BUDGET_MIB)}, 시작 기준 {sizing.human(admission.PLAN.high)}. "
+              "최대 10초 대기 후 거절 시 종료 코드 75를 반환합니다.")
         print(f"{program} --status")
         print(f"{program} --profiles")
         print(f"{program} --stats [--since TIME]")

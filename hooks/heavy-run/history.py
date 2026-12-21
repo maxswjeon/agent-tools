@@ -10,13 +10,14 @@ from contextlib import closing
 from pathlib import Path
 
 import admission
+from run_profiles import ALIASES
 from run_profiles import PROFILES as ALL_PROFILES
 
 DAY = 24 * 60 * 60
 RETENTION = 30 * DAY
 MAX_ROWS = 10_000
 HEALTHY_RUNS = 3
-PROFILES = {name: p.mib * 1024**2 for name, p in ALL_PROFILES.items() if p.mib >= 4096}
+PROFILES = {name: p.mib * 1024**2 for name, p in ALL_PROFILES.items() if p.mib >= 4096 or name == "2xlarge-run"}
 OUTCOMES = {"ok", "failed", "pressure", "oom", "incomplete"}
 KEY = re.compile(r"[0-9a-f]{64}")
 
@@ -34,6 +35,8 @@ def _key(value: str) -> str:
 def _runner(value: str | None, *, optional: bool = False) -> str | None:
     if value is None and optional:
         return None
+    if isinstance(value, str):
+        value = ALIASES.get(value, value)
     if value not in PROFILES:
         raise ValueError("unknown memory profile")
     return value
@@ -237,7 +240,7 @@ def summary(key: str, baseline: str | None, initial: str = "large-run") -> dict[
             if since_pressure is None:
                 since_pressure = successes
             if successes < HEALTHY_RUNS:
-                next_tier = rank[min(rank.index(used) + 1, len(rank) - 1)]
+                next_tier = rank[min(rank.index(str(_runner(used))) + 1, len(rank) - 1)]
                 if raised is None or PROFILES[next_tier] > PROFILES[raised]:
                     raised = next_tier
                     cause = outcome or "observer_lost"
@@ -246,7 +249,7 @@ def summary(key: str, baseline: str | None, initial: str = "large-run") -> dict[
         since_pressure = successes
     runner, reason = initial, "baseline" if baseline else "initial"
     if not baseline and since_pressure >= HEALTHY_RUNS:
-        runner, reason = "medium-run", "learned"
+        runner, reason = ALIASES.get("medium-run", "medium-run"), "learned"
     if peak is not None:
         required = next(
             (name for name, capacity in PROFILES.items() if peak <= capacity * 3 // 4),

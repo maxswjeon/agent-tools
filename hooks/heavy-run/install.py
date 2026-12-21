@@ -7,27 +7,19 @@ import subprocess
 import sys
 import tempfile
 import time
+from dataclasses import replace as with_inputs
 from pathlib import Path
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import admission
+import sizing
 
 COMMAND = '/usr/bin/python3 -I "$HOME/.local/libexec/heavy-run/guard.py"'
 HOOK = {"type": "command", "command": COMMAND, "timeout": 5}
 GROUP = {"matcher": "Bash", "hooks": [HOOK]}
-RUNNERS = (
-    "auto-run",
-    "micro-run",
-    "small-run",
-    "medium-run",
-    "large-run",
-    "xlarge-run",
-    "2xlarge-run",
-    "light-run",
-    "heavy-run",
-)
+RUNNERS = ("auto-run", *(name for name, *_ in sizing.LADDER), *sizing.LEGACY)
 
 
 def merge(document: dict, uninstall: bool) -> bool:
@@ -87,14 +79,40 @@ def replace(path: Path, data: bytes, mode: int, before: bytes | None, state: Pat
         temp.unlink(missing_ok=True)
 
 
+def gib(value: str) -> int:
+    size = float(value)
+    if not 0 <= size < 2**30:
+        raise argparse.ArgumentTypeError(f"invalid size in GiB: {value}")
+    return int(size * 1024)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--check", action="store_true", help="verify files and registrations without writing")
     action.add_argument("--uninstall", action="store_true", help="remove only hook registrations")
+    action.add_argument("--plan", action="store_true", help="print the memory plan for this host as JSON, write nothing")
     parser.add_argument("--claude-dir", action="append", type=Path, default=[], help="additional Claude config directory")
     parser.add_argument("--pool-parent", help="enable a single shared job slice under app.slice or a child")
+    for flag in ("--ram", "--zram", "--disk-swap"):
+        parser.add_argument(flag, type=gib, help=f"with --plan, assume this {flag[2:]} size in GiB")
     args = parser.parse_args()
+    overrides = {key: value for key, value in (("ram", args.ram), ("zram", args.zram), ("disk", args.disk_swap))
+                 if value is not None}
+    if overrides and not args.plan:
+        parser.error("--ram, --zram and --disk-swap require --plan")
+    if args.plan:
+        try:
+            host = with_inputs(sizing.detect(), **overrides)
+            plan = sizing.derive(host)
+        except (OSError, ValueError) as error:
+            print(f"heavy-run: {error}")
+            return 2
+        sizes = {f"{key}_mib": getattr(plan, key)
+                 for key in ("high", "max", "reserve", "heavy", "heavy_start", "moderate_start")}
+        profiles = {name: {"mib": mib, "slots": slots} for name, (mib, slots) in plan.profiles.items()}
+        print(json.dumps({**sizing.inputs(host), **sizes, "profiles": profiles, "aliases": plan.aliases}, indent=2))
+        return 0
     home = Path.home()
     source = Path(__file__).resolve().parent
     codex = Path(os.getenv("CODEX_HOME") or home / ".codex")
@@ -104,7 +122,19 @@ def main() -> int:
     changes: list[tuple[Path, bytes, int, bytes | None]] = []
     try:
         pool = None
+        saved_host = home / ".local/libexec/heavy-run/host-memory.json"
         if not args.uninstall:
+            # Keep saved inputs as they are. Resizing a live pool needs a drain first.
+            if saved_host.exists():
+                plan = sizing.load(saved_host)
+            else:
+                # An install from before sizing.py already runs the reference plan. With
+                # sizing.py present, the file was removed to resize, so detect again.
+                libexec = saved_host.parent
+                legacy = (libexec / "admission.py").exists() and not (libexec / "sizing.py").exists()
+                host = sizing.REFERENCE if legacy else sizing.detect()
+                plan = sizing.derive(host)
+                changes.append((saved_host, (json.dumps(sizing.inputs(host)) + "\n").encode(), 0o644, None))
             marker = home / ".local/libexec/heavy-run/pool-name"
             saved = marker.read_bytes() if marker.exists() else None
             if args.pool_parent or saved is not None:
@@ -115,13 +145,20 @@ def main() -> int:
                     raise ValueError("drain the old pool and remove pool-name before changing its parent")
                 unit = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "systemd/user" / pool
                 old = unit.read_bytes() if unit.exists() else None
-                if old is not None and old != admission.UNIT.encode():
+                if old is not None and old != admission.unit_text(plan).encode():
                     raise ValueError(f"conflicting unit: {unit}")
                 if not old:
-                    changes.append((unit, admission.UNIT.encode(), 0o644, None))
+                    # systemd applies new limits to a live slice. Never shrink one under a running job.
+                    events = admission.pool_path(pool) / "cgroup.events"
+                    if not args.check and events.exists() and "populated 1" in events.read_text():
+                        raise ValueError(f"jobs still run in {pool}, wait for them and stop it first")
+                    changes.append((unit, admission.unit_text(plan).encode(), 0o644, None))
                 if saved is None:
                     changes.append((marker, (pool + "\n").encode(), 0o644, None))
+            # Other sessions keep calling the hook during installation. Write
+            # sizing.py before every module that imports it.
             for name, dest, mode in (
+                ("sizing.py", ".local/libexec/heavy-run/sizing.py", 0o644),
                 ("admission.py", ".local/libexec/heavy-run/admission.py", 0o644),
                 ("history.py", ".local/libexec/heavy-run/history.py", 0o644),
                 ("capture.py", ".local/libexec/heavy-run/capture.py", 0o644),
@@ -153,16 +190,24 @@ def main() -> int:
                 print(f"Missing or different: {path}")
             if not changes:
                 if pool:
-                    admission.verify(admission.pool_path(pool))
+                    admission.verify(admission.pool_path(pool), plan)
                 print(f"Verified files and {len(targets)} hook registrations. Check trust in /hooks.")
+            try:
+                # Everything a resize changes follows from the pool max.
+                if saved_host.exists() and sizing.derive(sizing.detect()).max != plan.max:
+                    print("The saved memory plan does not match this host. See Sizing in README.md to resize.",
+                          file=sys.stderr)
+            except (OSError, ValueError) as error:
+                # Never change stdout or the exit status, which only cover the installed files.
+                print(f"Host memory not compared: {error}", file=sys.stderr)
             return int(bool(changes))
         for change in changes:
             replace(*change, state=home / ".local/state/heavy-run")
         if pool:
             admission.control("daemon-reload")
             admission.control("start", pool)
-            admission.verify(admission.pool_path(pool))
-            print(f"Verified {pool}: high=34G max=38G swap=0")
+            admission.verify(admission.pool_path(pool), plan)
+            print(f"Verified {pool}: high={sizing.limit(plan.high)} max={sizing.limit(plan.max)} swap=0")
     except (OSError, TypeError, ValueError, subprocess.SubprocessError) as error:
         print(f"heavy-run: {error}")
         return 2
