@@ -19,17 +19,7 @@ import sizing
 COMMAND = '/usr/bin/python3 -I "$HOME/.local/libexec/heavy-run/guard.py"'
 HOOK = {"type": "command", "command": COMMAND, "timeout": 5}
 GROUP = {"matcher": "Bash", "hooks": [HOOK]}
-RUNNERS = (
-    "auto-run",
-    "micro-run",
-    "small-run",
-    "medium-run",
-    "large-run",
-    "xlarge-run",
-    "2xlarge-run",
-    "light-run",
-    "heavy-run",
-)
+RUNNERS = ("auto-run", *(name for name, *_ in sizing.LADDER), *sizing.LEGACY)
 
 
 def merge(document: dict, uninstall: bool) -> bool:

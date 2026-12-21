@@ -112,8 +112,8 @@ that file. Without the file the helpers keep the reference host's values.
   Its reduced starts are 2/3 and 5/6 of that size.
 * A smaller tier exists only below the `2xlarge-run` size. A dropped tier
   keeps its wrapper as an alias of `2xlarge-run`.
-* Each tier gets `sqrt(2 × max / size)` slots rounded half up, at least 1
-  and at most 4, or 8 for `micro-run`.
+* Each tier gets `sqrt(2 × max / size)` slots rounded half up, at most 4,
+  or 8 for `micro-run`.
 
 The 5/8 share, the 2/9 zram charge and the square-root slot rule are fitted
 so the reference host keeps the limits it already ran with. No other host

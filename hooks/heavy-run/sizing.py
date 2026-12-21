@@ -51,17 +51,16 @@ def derive(host: Host) -> Plan:
     if pool < 4096:
         raise ValueError(f"host too small: {host.ram} MiB RAM and {host.zram} MiB zram "
                          f"leave a {pool} MiB pool, below the 4096 MiB minimum")
-    heavy = min(24576, pool * 2 // 3 // 1024 * 1024)
+    heavy = min(LADDER[-1][1], pool * 2 // 3 // 1024 * 1024)
     profiles: dict[str, tuple[int, int]] = {}
     for name, mib, _, cap in LADDER:
         if name == "2xlarge-run":
             mib = heavy
         elif mib >= heavy:
             continue
-        profiles[name] = (mib, min(cap, max(1, math.floor(math.sqrt(2 * pool / mib) + 0.5))))
+        profiles[name] = (mib, min(cap, math.floor(math.sqrt(2 * pool / mib) + 0.5)))
     # Only tiers at or above heavy are dropped, so 2xlarge-run is the closest remaining tier.
-    dropped = {name: "2xlarge-run" for name, *_ in LADDER if name not in profiles}
-    aliases = {name: dropped.get(target, target) for name, target in LEGACY.items()} | dropped
+    aliases = LEGACY | {name: "2xlarge-run" for name, *_ in LADDER if name not in profiles}
     return Plan(pool - min(4096, max(1024, pool // 8)), pool, min(4096, max(1024, host.ram // 16)),
                 heavy, heavy * 2 // 3, heavy * 5 // 6, profiles, aliases)
 

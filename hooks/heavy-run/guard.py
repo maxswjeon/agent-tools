@@ -817,15 +817,15 @@ def command_scope(command: Command, depth: int, cwd: str | None = None) -> Scope
                     args = args[1:]
             return required_scope(command.stdin, depth + 1) if command.stdin else Scope.DIRECT
         if name == "auto-run":
-            # The launcher rechecks argv and metadata, defaulting to 24 GiB.
+            # The launcher rechecks argv and metadata, defaulting to 2xlarge-run.
             return Scope.DIRECT
         if name in WRAPPERS:
             available = WRAPPERS[name]
             if available == Scope.XXLARGE:
                 return Scope.DIRECT
-            # An explicit 4, 8 or 16 GiB choice is suitable for a reviewed
-            # Python file of known size. Unknown files still default to 24 GiB
-            # when they are not wrapped.
+            # An explicit medium, large or xlarge choice is suitable for a
+            # reviewed Python file of known size. Unknown files still default
+            # to 2xlarge-run when they are not wrapped.
             if available in {Scope.MEDIUM, Scope.LARGE, Scope.XLARGE} and python_file(args):
                 return Scope.DIRECT
             if depth >= 8:
