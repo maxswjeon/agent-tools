@@ -13,9 +13,9 @@ the appropriate systemd scope. Each limit includes the job's children.
 | `xlarge-run` | 2 | 16 GiB | Reviewed jobs that need more than 8 GiB and fit in 16 GiB |
 | `2xlarge-run` | 2 | 24 GiB | Unknown inputs, models, full builds and large test suites |
 
-The table and the 34, 38, 24, 16, 20 and 4 GiB figures below are the values
-derived for the reference host: 68.6 GiB of RAM and one 32 GiB zram device.
-Other hosts get their own values, see [Sizing](#sizing).
+The table and the GiB figures outside [Sizing](#sizing) describe the
+reference host: 68.6 GiB of RAM and one 32 GiB zram device. Run
+`small-run --profiles` for the values on this host.
 
 The table shows concurrency with the shared pool enabled. Each job keeps its
 own limit and zero swap. The pool measures all jobs and their children through
@@ -121,22 +121,26 @@ was measured. For example, 16 GiB of RAM (`MemTotal` 16,084 MiB) without
 swap gets a 9 GiB pool with an 8064 MiB high. `micro-run`, `small-run` and
 `medium-run` get 8, 4 and 2 slots, and `2xlarge-run` gets two 6 GiB slots.
 `large-run` and `xlarge-run` become aliases.
-Preview a plan without writing anything. `--ram`, `--zram` and
-`--disk-swap` take GiB and replace the detected values.
+
+From `hooks/heavy-run/`, preview a plan without writing anything. `--ram`,
+`--zram` and `--disk-swap` take GiB and replace the detected values. `--ram`
+is `MemTotal`, which is lower than the installed size: about 15.7 for the
+16 GiB host above.
 
 ```sh
 /usr/bin/python3 -I install.py --plan
-/usr/bin/python3 -I install.py --plan --ram 16 --zram 8
+/usr/bin/python3 -I install.py --plan --ram 15.7 --zram 0
 ```
 
 The installer never resizes by itself. It keeps a saved `host-memory.json`
 and refuses a pool unit with different limits. Upgrading an install made
 before `host-memory.json` existed saves the reference host's values, which
-that install already runs with. `--check` prints a note to
-stderr when the saved values no longer match the host. To resize, wait
-until no jobs run in the pool, stop the pool slice with
-`systemctl --user stop`, remove `host-memory.json` and the pool unit under
-`~/.config/systemd/user/`, then reinstall.
+that install already runs with. `--check` prints a note to stderr when this
+host would now get a different pool. To resize, first confirm that `--plan`
+accepts this host. Then wait until no jobs run in the pool, stop it with
+`systemctl --user stop "$(cat ~/.local/libexec/heavy-run/pool-name)"`, remove
+`host-memory.json` and the pool unit under `~/.config/systemd/user/`, then
+reinstall. The installer refuses while a job still runs in the pool.
 
 ## Install on a Linux host
 
@@ -357,7 +361,8 @@ cache state and untracked inputs may still change actual memory use.
   also neutral. A cgroup limit hit or OOM raises the next recommendation
   one tier above the affected limit, capped at 24 GiB. Three subsequent
   successes clear that increase. The launcher never retries a command.
-* `auto-run` and explicit wrappers from 4 GiB upward record eligible jobs.
+* `auto-run`, `2xlarge-run` and explicit wrappers from 4 GiB upward record
+  eligible jobs.
   Manually selected profiles keep their limits. The observer runs inside
   the scope, starts the command once and reads `memory.peak` and
   `memory.events` after it exits. A surviving subprocess makes the sample

@@ -1,14 +1,20 @@
 """Synthetic records only. Never read actual session history in the test suite."""
 import json
+import os
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 import audit_sessions as audit
+import sizing
 
 
+# The audit reads this machine's installed plan. Pin it for the suite.
+@patch.object(audit, "PLAN", sizing.derive(sizing.REFERENCE))
 class AuditTest(unittest.TestCase):
     def test_guard_diagnostics_are_separate_and_reject_untrusted_labels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch("audit_sessions.runtime_dir", return_value=Path(tmp)):
@@ -56,6 +62,24 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(report["memory"], {"n": 3, "reduced_starts": 2,
                                             "admitted_over_prior_gate": {"headroom": 1}})
         self.assertEqual(audit.classify(True, True, "auto-run: memory sample unavailable", 75), "sample")
+
+    def test_reduced_starts_follow_the_installed_plan(self) -> None:
+        event = {"profile": "heavy-job", "wait_ms": 8, "admitted": True, "policy": "cache-tiers-v3"}
+        rows = [dict(event, start_bytes=4 * 1024**3, memory={"psi": 0.0}),
+                dict(event, start_bytes=5 * 1024**3, memory={"psi": 2.0}),
+                dict(event, start_bytes=6 * 1024**3, memory={"psi": 2.0})]
+        with patch.object(audit, "PLAN", sizing.derive(sizing.Host(16084))):
+            data = audit.waits(rows)["memory"]
+        self.assertEqual((data["reduced_starts"], data["moderate_psi"]["starts_at_20g"]), (2, 1))
+
+    def test_damaged_host_memory_is_reported_and_does_not_stop_the_audit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp, ".local/libexec/heavy-run/host-memory.json")
+            saved.parent.mkdir(parents=True)
+            saved.write_text("{}")
+            result = subprocess.run([sys.executable, "-I", audit.__file__, "--help"], env=os.environ | {"HOME": tmp},
+                                    capture_output=True, text=True, check=True)
+        self.assertIn(f"invalid {saved}", result.stderr)
 
     def test_admission_times_and_reason_precedence(self) -> None:
         rows: list[dict] = [

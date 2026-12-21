@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 import admission
 import run_profiles as run
+import sizing
 from admission import GIB, HIGH, MAX, MIB, Usage
 
 
@@ -27,6 +28,12 @@ class AdmissionTest(unittest.TestCase):
         self.locks.mkdir()
         self.heavy = run.PROFILES["2xlarge-run"]
         self.medium = run.PROFILES["medium-run"]
+
+    def test_reference_unit_matches_existing_installs(self) -> None:
+        # The installer compares these bytes and refuses any other unit.
+        self.assertEqual(admission.unit_text(sizing.derive(sizing.REFERENCE)), (
+            "[Unit]\nDescription=Shared memory limit for bounded shell jobs\n\n[Slice]\nMemoryAccounting=yes\n"
+            "MemoryHigh=34G\nMemoryMax=38G\nMemorySwapMax=0\n"))
 
     def test_observed_snapshot_admits_a_second_heavy_and_medium(self) -> None:
         usage = Usage(4258336768, 0, 0, MAX, 32 * GIB, 0)

@@ -19,9 +19,16 @@ if __name__ == "__main__":
 
 import admission
 import history
+import sizing
 from run_profiles import PROFILES, SPACING_REASON, runtime_dir
 
 HOME = Path.home()
+# The audit runs from a checkout. The launcher charges starts by the installed plan.
+try:
+    PLAN = sizing.load(HOME / ".local/libexec/heavy-run/host-memory.json")
+except (OSError, ValueError) as error:
+    print(f"{error}, counting reduced starts by the reference plan", file=sys.stderr)
+    PLAN = sizing.derive(sizing.REFERENCE)
 T3 = HOME / ".t3/userdata"
 AUDIT = Path("/mnt/audit/claude")
 NAMES = {p.base: name.removesuffix("-run") for name, p in PROFILES.items()}
@@ -382,7 +389,8 @@ def waits(events: list[dict]) -> dict:
         result["memory"] = {
             "n": len(snapshots),
             "reduced_starts": sum(e.get("profile") == "heavy-job" and
-                                  e.get("start_bytes") in (admission.HEAVY_START, admission.MODERATE_START)
+                                  e.get("start_bytes") in (PLAN.heavy_start * admission.MIB,
+                                                           PLAN.moderate_start * admission.MIB)
                                   for e in grants),
             "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in grants if e.get("prior_block")),
         }
@@ -391,7 +399,7 @@ def waits(events: list[dict]) -> dict:
                 "n": len(moderate),
                 "denied": sum(not e["admitted"] for e in moderate),
                 "starts_at_20g": sum(e["admitted"] and e.get("profile") == "heavy-job"
-                                     and e.get("start_bytes") == admission.MODERATE_START for e in moderate),
+                                     and e.get("start_bytes") == PLAN.moderate_start * admission.MIB for e in moderate),
                 "admitted_over_prior_gate": Counter(reason(e["prior_block"]) for e in moderate
                                                      if e["admitted"] and e.get("prior_block")),
             }

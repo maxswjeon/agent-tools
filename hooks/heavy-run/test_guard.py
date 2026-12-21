@@ -1,5 +1,7 @@
 """Representative agent shell requests. These strings must never be evaluated."""
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -212,6 +214,23 @@ class GuardTest(unittest.TestCase):
         with patch.multiple(guard, LIMITS=limits, RUNNERS=runners, WRAPPERS=wrappers):
             self.assertNotIn("choose", reason())
             self.assertIn("Keep 3 GiB for unknown", reason())
+
+    def test_installed_guard_reads_saved_host_memory(self) -> None:
+        event = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "s", "tool_use_id": "t",
+                 "tool_input": {"command": "python batch.py"}}
+        with tempfile.TemporaryDirectory() as tmp:
+            for path in Path(guard.__file__).parent.glob("[!t]*.py"):
+                shutil.copy(path, tmp)
+            # A damaged file must still produce a denial, sized for the reference host.
+            for saved, size in (('{"ram_mib": 16084, "zram_mib": 0, "disk_swap_mib": 0}', "6 GiB"), ("{}", "24 GiB")):
+                Path(tmp, "host-memory.json").write_text(saved)
+                process = subprocess.run(
+                    [sys.executable, "-I", str(Path(tmp, "guard.py"))], input=json.dumps(event),
+                    capture_output=True, check=True, text=True, env=os.environ | {"HOME": tmp, "XDG_RUNTIME_DIR": tmp},
+                )
+                result = json.loads(process.stdout)["hookSpecificOutput"]
+                self.assertEqual(result["permissionDecision"], "deny")
+                self.assertIn(f"needs a {size}, zero-swap scope", result["permissionDecisionReason"])
 
     def test_large_quoted_script(self) -> None:
         script = "python -c '" + "x = 1\n" * 100_000 + "'"

@@ -271,7 +271,8 @@ def main(program: str, args: list[str]) -> int:
         return 0 if args else 2
     job = None
     learning = "below_learning_tier"
-    if auto or (name in PROFILES and PROFILES[name].mib >= 4096):
+    # On small hosts 2xlarge-run is below 4 GiB and stands in for the dropped tiers.
+    if auto or name == "2xlarge-run" or (name in PROFILES and PROFILES[name].mib >= 4096):
         from measured_jobs import lookup_job
 
         job, learning = lookup_job(args, os.getcwd())

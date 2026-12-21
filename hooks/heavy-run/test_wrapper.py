@@ -153,6 +153,44 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(launch("medium-run"), "medium-job.scope")
         self.assertEqual(launch("auto-run"), "heavy-job.scope")
 
+    def test_small_hosts_route_dropped_tiers_to_2xlarge(self) -> None:
+        config = self.root / ".config/heavy-run/jobs.json"
+        config.parent.mkdir(parents=True)
+        (self.root / ".git").mkdir()
+        python = self.root / "python"
+        python.touch(mode=0o700)
+        pinned = {}
+        for name in ("manifest", "server.py"):
+            (self.root / name).write_bytes(b"pinned")
+            pinned[name] = hashlib.sha256(b"pinned").hexdigest()
+        jobs = [{"argv": argv, "runner": "large-run", "requires": [], "sha256": {"manifest": pinned["manifest"]}}
+                for argv in (["pytest", "-n", "2"], ["cargo", "test"])]
+        project = {"root": str(self.root.resolve()), "jobs": jobs, "learn": {"pytest": ["manifest"]}}
+        server = [str(python), "-Bu", "server.py"]
+        entry = {"cwd": str(self.root), "executable": str(python), "argv": server[1:], "requires": [],
+                 "sha256": {"server.py": pinned["server.py"]}, "runner": "small-run",
+                 "replace_wrapper": "medium-run"}
+        config.write_text(json.dumps({"version": 1, "projects": [project], "commands": [entry]}))
+        config.chmod(0o600)
+
+        def launch(name: str, *args: str) -> str:
+            return subprocess.run([self.bin / name, *args], cwd=self.root, env=self.env, text=True,
+                                  stdin=subprocess.DEVNULL, capture_output=True, check=True).stdout
+
+        for ram, pool, heavy in ((16084, "8064 MiB high, 9 GiB max", "6G"), (8192, "4 GiB high, 5 GiB max", "3G")):
+            with self.subTest(ram=ram):
+                (self.root / ".local/libexec/heavy-run/host-memory.json").write_text(
+                    json.dumps({"ram_mib": ram, "zram_mib": 0, "disk_swap_mib": 0}))
+                self.assertIn(pool, launch("small-run", "--profiles"))
+                report = json.loads(launch("auto-run", "--explain", "pytest", "-n", "2"))
+                self.assertEqual((report["runner"], report["learning"]), ("2xlarge-run", True))
+                self.assertEqual(launch("auto-run", "--resolve", "cargo", "test").strip(), "2xlarge-run")
+                launch("large-run", "true")
+                self.assertEqual(self.called_units()[-1], "heavy-job.scope")
+                self.assertIn(f"MemoryMax={heavy}", self.arguments())
+                launch("medium-run", *server)
+                self.assertEqual(self.called_units()[-1], "light-job.scope")
+
     def test_new_job_can_start_alongside_heavy_without_bypassing_budget(self) -> None:
         config = self.root / ".config/heavy-run/jobs.json"
         config.parent.mkdir(parents=True)

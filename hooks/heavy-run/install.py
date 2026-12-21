@@ -128,8 +128,10 @@ def main() -> int:
             if saved_host.exists():
                 plan = sizing.load(saved_host)
             else:
-                # An install from before host-memory.json already runs the reference plan.
-                legacy = (home / ".local/libexec/heavy-run/admission.py").exists()
+                # An install from before sizing.py already runs the reference plan. With
+                # sizing.py present, the file was removed to resize, so detect again.
+                libexec = saved_host.parent
+                legacy = (libexec / "admission.py").exists() and not (libexec / "sizing.py").exists()
                 host = sizing.REFERENCE if legacy else sizing.detect()
                 plan = sizing.derive(host)
                 changes.append((saved_host, (json.dumps(sizing.inputs(host)) + "\n").encode(), 0o644, None))
@@ -146,6 +148,10 @@ def main() -> int:
                 if old is not None and old != admission.unit_text(plan).encode():
                     raise ValueError(f"conflicting unit: {unit}")
                 if not old:
+                    # systemd applies new limits to a live slice. Never shrink one under a running job.
+                    events = admission.pool_path(pool) / "cgroup.events"
+                    if not args.check and events.exists() and "populated 1" in events.read_text():
+                        raise ValueError(f"jobs still run in {pool}, wait for them and stop it first")
                     changes.append((unit, admission.unit_text(plan).encode(), 0o644, None))
                 if saved is None:
                     changes.append((marker, (pool + "\n").encode(), 0o644, None))
@@ -187,11 +193,13 @@ def main() -> int:
                     admission.verify(admission.pool_path(pool), plan)
                 print(f"Verified files and {len(targets)} hook registrations. Check trust in /hooks.")
             try:
-                if saved_host.exists() and sizing.derive(sizing.detect()) != plan:
-                    print("Host memory changed: drain the pool and remove host-memory.json and the pool unit "
-                          "to resize.", file=sys.stderr)
-            except (OSError, ValueError):
-                pass  # An unreadable host never changes the exact --check output.
+                # Everything a resize changes follows from the pool max.
+                if saved_host.exists() and sizing.derive(sizing.detect()).max != plan.max:
+                    print("The saved memory plan does not match this host. See Sizing in README.md to resize.",
+                          file=sys.stderr)
+            except (OSError, ValueError) as error:
+                # Never change stdout or the exit status, which only cover the installed files.
+                print(f"Host memory not compared: {error}", file=sys.stderr)
             return int(bool(changes))
         for change in changes:
             replace(*change, state=home / ".local/state/heavy-run")

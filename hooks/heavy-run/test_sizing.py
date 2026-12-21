@@ -32,6 +32,12 @@ class SizingTest(unittest.TestCase):
         })
         self.assertEqual(plan.aliases, {**sizing.LEGACY, "large-run": "2xlarge-run", "xlarge-run": "2xlarge-run"})
 
+    def test_larger_host_gets_more_slots_not_larger_tiers(self) -> None:
+        self.assertEqual(derive(Host(128000)).profiles, {
+            "micro-run": (256, 8), "small-run": (1024, 4), "medium-run": (4096, 4),
+            "large-run": (8192, 4), "xlarge-run": (16384, 3), "2xlarge-run": (24576, 3),
+        })
+
     def test_disk_swap_never_changes_the_plan(self) -> None:
         for host in (sizing.REFERENCE, Host(16084), Host(8 * GIB, 4 * GIB)):
             self.assertEqual(derive(host), derive(Host(host.ram, host.zram, 64 * GIB)))
