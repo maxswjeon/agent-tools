@@ -1,0 +1,3 @@
+#!/bin/sh
+# Keep the entry point identical for every installed name.
+exec /usr/bin/python3 -I "$HOME/.local/libexec/heavy-run/run_profiles.py" "${0##*/}" "$@"

@@ -1,16 +1,22 @@
-# Allow-list: only original skills are tracked. Everything else here is a symlink to
-# another package (korean-contracts, orchestrate), Anthropic's synced skills, a local copy
-# of a third-party skill (contract-review-questions, unlicensed upstream), or tool state.
-# A new original skill needs its own `!/<name>/` line.
+# Only publish the components listed below. Existing installations may also
+# contain local skills, external links and application state.
 /*
 !/.gitignore
 !/README.md
-!/address-pr-comments/
-!/cleanup-worktree/
-!/hooks/
-!/loop-pr-comments/
 
-# local backups and caches
+!/skills/
+/skills/*
+!/skills/address-pr-comments/
+!/skills/cleanup-worktree/
+!/skills/loop-pr-comments/
+
+!/hooks/
+/hooks/*
+!/hooks/heavy-run/
+!/hooks/self-match-guard/
+
 *.bak
 *.bak-*
 __pycache__/
+.mypy_cache/
+.ruff_cache/
