@@ -26,6 +26,13 @@ class Profile(NamedTuple):
         return f"{self.mib // 1024}G" if self.mib % 1024 == 0 else f"{self.mib}M"
 
     @property
+    def cpu_quota(self) -> str:
+        # One CPU per 2 GiB, at least one. Node, Rust and coreutils `nproc` read
+        # the cgroup quota, so Jest, Vitest, cargo and `make -j$(nproc)` then
+        # start as many workers as the memory limit holds instead of 47.
+        return f"{max(1, self.mib // 2048) * 100}%"
+
+    @property
     def units(self) -> tuple[str, ...]:
         return (f"{self.base}.scope", *(f"{self.base}-{i}.scope" for i in range(2, self.slots + 1)))
 
@@ -340,6 +347,7 @@ def main(program: str, args: list[str]) -> int:
     os.execvp("systemd-run", [
         "systemd-run", "--user", "--scope", detail, "--collect",
         f"--unit={unit}", "--expand-environment=no", "-p", f"MemoryMax={profile.limit}",
+        "-p", f"CPUQuota={profile.cpu_quota}",
         "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--", *args,
     ])
 

@@ -195,15 +195,15 @@ class WrapperTest(unittest.TestCase):
         self.assertEqual(json.loads(launch("--explain", "pytest").stdout)["reason"], "invalid_inputs")
 
     def test_selects_independent_units_and_limits(self) -> None:
-        for name, unit, limit in (
-            ("micro-run", "micro-job.scope", "MemoryMax=256M"),
-            ("small-run", "light-job.scope", "MemoryMax=1G"),
-            ("light-run", "light-job.scope", "MemoryMax=1G"),
-            ("medium-run", "medium-job.scope", "MemoryMax=4G"),
-            ("large-run", "large-job.scope", "MemoryMax=8G"),
-            ("xlarge-run", "xlarge-job.scope", "MemoryMax=16G"),
-            ("2xlarge-run", "heavy-job.scope", "MemoryMax=24G"),
-            ("heavy-run", "heavy-job.scope", "MemoryMax=24G"),
+        for name, unit, limit, quota in (
+            ("micro-run", "micro-job.scope", "MemoryMax=256M", "CPUQuota=100%"),
+            ("small-run", "light-job.scope", "MemoryMax=1G", "CPUQuota=100%"),
+            ("light-run", "light-job.scope", "MemoryMax=1G", "CPUQuota=100%"),
+            ("medium-run", "medium-job.scope", "MemoryMax=4G", "CPUQuota=200%"),
+            ("large-run", "large-job.scope", "MemoryMax=8G", "CPUQuota=400%"),
+            ("xlarge-run", "xlarge-job.scope", "MemoryMax=16G", "CPUQuota=800%"),
+            ("2xlarge-run", "heavy-job.scope", "MemoryMax=24G", "CPUQuota=1200%"),
+            ("heavy-run", "heavy-job.scope", "MemoryMax=24G", "CPUQuota=1200%"),
         ):
             with self.subTest(name=name):
                 result = self.invoke(name, "python", "job.py", "argument with space")
@@ -211,6 +211,7 @@ class WrapperTest(unittest.TestCase):
                 arguments = self.arguments()
                 self.assertIn(f"--unit={unit}", arguments)
                 self.assertIn(limit, arguments)
+                self.assertIn(quota, arguments)
                 self.assertIn("MemorySwapMax=0", arguments)
                 self.assertNotIn("MemoryOOMGroup=yes", arguments)
                 self.assertIn("OOMPolicy=kill", arguments)
