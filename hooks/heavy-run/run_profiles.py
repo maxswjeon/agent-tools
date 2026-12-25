@@ -29,7 +29,7 @@ class Profile(NamedTuple):
     def cpu_quota(self) -> str:
         # One CPU per 2 GiB, at least one. Node, Rust and coreutils `nproc` read
         # the cgroup quota, so Jest, Vitest, cargo and `make -j$(nproc)` then
-        # start as many workers as the memory limit holds instead of 47.
+        # start as many workers as the memory limit holds, not one per host core.
         return f"{max(1, self.mib // 2048) * 100}%"
 
     @property
