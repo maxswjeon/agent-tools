@@ -43,6 +43,7 @@ class WrapperTest(unittest.TestCase):
         systemd_run.write_text(
             "#!/bin/sh\n"
             "printf '%s\\n' \"$@\" > \"$WRAPPER_ARGS\"\n"
+            "printf '%s' \"$OMP_THREAD_LIMIT\" > \"$WRAPPER_ARGS.threads\"\n"
             "for arg do case \"$arg\" in --unit=*) unit=${arg#--unit=};; esac; done\n"
             "printf '%s\\n' \"$unit\" >> \"$WRAPPER_CALLS\"\n"
             "if [ -n \"${STUB_BLOCK_DIR:-}\" ]; then\n"
@@ -65,7 +66,7 @@ class WrapperTest(unittest.TestCase):
             "done\n"
         )
         systemctl.chmod(0o755)
-        self.env = os.environ | {
+        self.env = {k: v for k, v in os.environ.items() if k != "OMP_THREAD_LIMIT"} | {
             "PATH": str(self.bin), "HOME": str(self.root), "WRAPPER_ARGS": str(self.args),
             "WRAPPER_STDIN": str(self.stdin), "WRAPPER_CALLS": str(self.calls),
             "XDG_RUNTIME_DIR": str(self.runtime),
@@ -90,6 +91,9 @@ class WrapperTest(unittest.TestCase):
 
     def arguments(self) -> list[str]:
         return self.args.read_text().splitlines()
+
+    def thread_limit(self) -> str:
+        return Path(f"{self.args}.threads").read_text()
 
     def called_units(self) -> list[str]:
         return self.calls.read_text().splitlines() if self.calls.exists() else []
@@ -212,10 +216,15 @@ class WrapperTest(unittest.TestCase):
                 self.assertIn(f"--unit={unit}", arguments)
                 self.assertIn(limit, arguments)
                 self.assertIn(quota, arguments)
+                self.assertEqual(f"CPUQuota={self.thread_limit()}00%", quota)
                 self.assertIn("MemorySwapMax=0", arguments)
                 self.assertNotIn("MemoryOOMGroup=yes", arguments)
                 self.assertIn("OOMPolicy=kill", arguments)
                 self.assertEqual(arguments[-4:], ["--", "python", "job.py", "argument with space"])
+
+    def test_keeps_a_thread_limit_the_caller_set(self) -> None:
+        self.invoke("large-run", "true", extra_env={"OMP_THREAD_LIMIT": "2"})
+        self.assertEqual(self.thread_limit(), "2")
 
     def test_uses_first_inactive_slot_and_preserves_old_unit_name(self) -> None:
         cases: tuple[tuple[str, list[str], str], ...] = (

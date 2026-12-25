@@ -15,13 +15,16 @@ the appropriate systemd scope. Each limit includes the job's children.
 
 The table shows concurrency with the shared pool enabled. Each job keeps its
 own limit and zero swap. It also gets one CPU per 2 GiB, at least one, as a
-`CPUQuota`: Node, Rust and coreutils `nproc` report that quota as the core
-count, so Jest, Vitest, cargo and `make -j$(nproc)` start as many workers as
-the memory limit holds rather than one per host core. The pool measures all
-jobs and their children through `memory.current`. It starts reclaiming memory
-at **34 GiB** and enforces **38 GiB** across sessions. Both a second 24 GiB
-job and four 4 GiB jobs are possible when their actual memory use leaves
-enough space.
+`CPUQuota`. Node and Rust report that quota as the core count, so Jest, Vitest
+and cargo start as many workers as the memory limit holds rather than one per
+host core. OpenMP and older GNU `nproc` builds (9.7, say) ignore the quota, so
+the launcher also sets `OMP_THREAD_LIMIT` to the same number unless the caller
+already has. Python's `os.cpu_count()` ignores both.
+
+The pool measures all jobs and their children through `memory.current`. It
+starts reclaiming memory at **34 GiB** and enforces **38 GiB** across sessions.
+Both a second 24 GiB job and four 4 GiB jobs are possible when their actual
+memory use leaves enough space.
 
 The launcher checks the full request against the estimated working set
 under the 38 GiB pool cap and host `MemAvailable` less a 4 GiB reserve.
