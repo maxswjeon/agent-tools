@@ -26,6 +26,12 @@ class Profile(NamedTuple):
         return f"{self.mib // 1024}G" if self.mib % 1024 == 0 else f"{self.mib}M"
 
     @property
+    def cpus(self) -> int:
+        # One CPU per 2 GiB, at least one, so tools that size worker pools by
+        # core count start as many as the memory limit holds.
+        return max(1, self.mib // 2048)
+
+    @property
     def units(self) -> tuple[str, ...]:
         return (f"{self.base}.scope", *(f"{self.base}-{i}.scope" for i in range(2, self.slots + 1)))
 
@@ -337,9 +343,12 @@ def main(program: str, args: list[str]) -> int:
         # scope so memory.peak remains readable even for very short commands.
         observer = str(Path(__file__).with_name("capture.py"))
         args = ["/usr/bin/python3", "-I", observer, job.key, name, unit, *args]
+    # OpenMP and older GNU nproc (9.7, say) ignore the quota but honour this limit.
+    os.environ.setdefault("OMP_THREAD_LIMIT", str(profile.cpus))
     os.execvp("systemd-run", [
         "systemd-run", "--user", "--scope", detail, "--collect",
         f"--unit={unit}", "--expand-environment=no", "-p", f"MemoryMax={profile.limit}",
+        "-p", f"CPUQuota={profile.cpus * 100}%",
         "-p", "MemorySwapMax=0", "-p", "OOMPolicy=kill", "--", *args,
     ])
 
